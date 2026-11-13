@@ -28,6 +28,8 @@ setup(
             'segment_planner_node = planning.segment_planner_node:main',
             'frenet_state_node = planning.frenet_state_node:main',
             'fake_opponent_node = planning.fake_opponent_node:main',
+            'spliner_node = planning.spliner_node:main',
+            'obstacle_tracker_node = planning.obstacle_tracker_node:main',
         ],
     },
 )
