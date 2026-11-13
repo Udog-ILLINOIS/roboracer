@@ -12,6 +12,7 @@ setup(
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
         (os.path.join('share', package_name, 'config'), glob('config/*.ini')),
+        (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -35,6 +36,8 @@ setup(
             'opponent_trajectory_node = planning.opponent_trajectory_node:main',
             'update_waypoints_node = planning.update_waypoints_node:main',
             'predictor_opponent_trajectory_node = planning.predictor_opponent_trajectory_node:main',
+            'global_waypoints_publisher_node = planning.global_waypoints_publisher_node:main',
+            'state_machine_stub_node = planning.state_machine_stub_node:main',
         ],
     },
 )
