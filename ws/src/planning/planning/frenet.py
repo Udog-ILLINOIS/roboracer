@@ -79,7 +79,12 @@ class FrenetConverter:
     def from_raceline(cls, path):
         """Build from a raceline.csv written by build_raceline (TUM output format)."""
         t = np.loadtxt(path, comments='#', delimiter=';', ndmin=2)
-        return cls(t[:, [_X, _Y]], s=t[:, _S], psi=t[:, _PSI], kappa=t[:, _KAPPA], vx=t[:, _VX])
+        # TUM measures psi from the +y axis: the tangent is (-sin psi, cos psi). Every other
+        # heading in this module, and the car's yaw, is measured from +x, so add pi/2.
+        # Without this the offset direction and the heading are 90 degrees apart: a round trip
+        # through to_cartesian and to_frenet on the porto raceline then drifts by up to 0.6 m.
+        return cls(t[:, [_X, _Y]], s=t[:, _S], psi=t[:, _PSI] + np.pi / 2,
+                   kappa=t[:, _KAPPA], vx=t[:, _VX])
 
     @classmethod
     def from_centerline(cls, path):

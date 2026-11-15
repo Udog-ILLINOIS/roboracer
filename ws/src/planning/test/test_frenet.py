@@ -100,12 +100,23 @@ def track(tmp_path_factory):
                np.column_stack((xy, np.full(len(th), W_RIGHT), np.full(len(th), W_LEFT))),
                delimiter=',', header='x_m,y_m,w_tr_right_m,w_tr_left_m')
     s_col = np.arange(len(th)) * (2 * np.pi * R_T / len(th))
+    # TUM psi is measured from +y, so the anticlockwise tangent at angle th is psi = th
     np.savetxt(d / 'raceline.csv',
-               np.column_stack((s_col, xy[:, 0], xy[:, 1], th + np.pi / 2,
+               np.column_stack((s_col, xy[:, 0], xy[:, 1], th,
                                 np.full(len(th), 1 / R_T), np.full(len(th), 5.0),
                                 np.zeros(len(th)))),
                delimiter=';', header='s_m; x_m; y_m; psi_rad; kappa_radpm; vx_mps; ax_mps2')
     return FrenetConverter.from_track(str(d))
+
+
+def test_tum_heading_convention(track):
+    """Heading comes out measured from +x, and +d lies left of travel (towards the centre here)."""
+    for s in np.linspace(0, track.length, 25, endpoint=False):
+        th = s / R_T
+        assert np.cos(track.heading_at(s) - (th + np.pi / 2)) == pytest.approx(1.0, abs=1e-4)
+    x, y = track.to_cartesian(np.array([3.0, 10.0]), 0.3)
+    # 600-sided polygon reference, so the offset is taken along chords: a 1 mm tolerance
+    assert np.hypot(x, y) == pytest.approx(R_T - 0.3, abs=1e-3)
 
 
 def test_track_bounds_recover_the_widths(track):

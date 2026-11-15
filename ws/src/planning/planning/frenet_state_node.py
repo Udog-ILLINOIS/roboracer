@@ -99,6 +99,10 @@ class FrenetStateNode(Node):
         self.have_odom = True
 
     def pose_cb(self, msg):
+        # Without odometry the speed is still 0, so the published velocity would be wrong.
+        # Hold the state back until the first odom message rather than publish a false stop.
+        if not self.have_odom:
+            return
         x = msg.pose.position.x
         y = msg.pose.position.y
         yaw = yaw_from_quaternion(msg.pose.orientation)

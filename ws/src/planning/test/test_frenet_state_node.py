@@ -21,7 +21,7 @@ def tracks(tmp_path_factory):
                delimiter=',', header='x_m,y_m,w_tr_right_m,w_tr_left_m')
     np.savetxt(d / 'raceline.csv',
                np.column_stack((np.arange(N) * (2 * np.pi * R / N), xy[:, 0], xy[:, 1],
-                                th + np.pi / 2, np.full(N, 1 / R), np.full(N, 3.0), np.zeros(N))),
+                                th, np.full(N, 1 / R), np.full(N, 3.0), np.zeros(N))),  # TUM psi
                delimiter=';', header='s_m; x_m; y_m; psi_rad; kappa_radpm; vx_mps; ax_mps2')
     return root
 

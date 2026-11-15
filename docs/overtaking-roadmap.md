@@ -141,3 +141,44 @@ That is a real addition to image build time and size.
 If anyone wants to see FSDP running before any of this, the honest way is to stand up ForzaETH's
 ROS 1 race_stack separately and run it there as upstream intends, as a reference implementation
 rather than an integration.
+
+## Next steps
+
+### Done in review (this branch)
+
+- **Raceline heading convention.** `from_raceline` used TUM's `psi` as the standard heading. TUM
+  measures it from +y, so every offset was applied 90 degrees off. On the porto raceline the
+  round trip drifted up to 0.6 m; after the fix it is under 1 mm in d and 2 cm in s at
+  |d| <= 0.3 m, which matches the |d| * spacing / (2R) law. The synthetic fixtures had the same
+  error baked in, so they are corrected too, and `test_tum_heading_convention` pins it.
+- **No false stop at startup.** `frenet_state_node` published before the first odometry message,
+  which made the car look stationary to every planner. It now waits for odom.
+
+### Before [2/3] merges
+
+1. Run `frenet_state_node` against a live `/localized_pose` on a recorded bag or the sim, and
+   check `/car_state/odom_frenet` against the ground truth the localization benchmark already
+   records. The unit tests cannot catch a frame or topic mismatch.
+2. Reconcile with the existing segment planner. The fork's `main` already has `tum_segment.py`,
+   `plan_segment.py`, `segment_planner_node.py` and `pass_line.py` (6f33b94), which plan
+   minimum-time overtakes around an opponent. This roadmap says there is nothing to plan
+   against and does not mention them. Decide whether [2/3] is a second planner, a replacement,
+   or the reactive fallback for when the segment planner has no valid pass.
+3. Confirm `/perception/obstacles` is the topic the segment planner subscribes to, so the
+   synthetic opponent drives both.
+
+### Ladder
+
+- **[2/3] Reactive overtaking planner.** Deviate in d around a tracked obstacle and rejoin the
+  raceline. This is rung 5 in the ladder above; it is the baseline that closes the loop.
+- **[3/3] ForzaETH ports.** `update_waypoints`, `collision_prediction` and
+  `opponent_trajectory` as shared ROS 2 nodes, so Predictive Spliner and FSDP can both import
+  them. This is the "port once" argument above.
+- **Rung 3, real detection.** LiDAR segmentation, rejecting returns that match the map's track
+  edges, clustering, and cross-frame tracking for velocity. Still the largest piece and the one
+  that makes the synthetic opponent unnecessary. Its output must match `ObstacleArray` exactly so
+  nothing downstream changes.
+- **Rung 4, two cars.** The club stack already runs two cars: `race_cars.sh` starts per-driver
+  containers in the AutoDRIVE multitrack build. Check whether that covers an opponent on a
+  separate namespace before building anything new for it.
+- **Rung 6, FSDP.** Only after 1 through 5. Start from the seven ROS-free files listed above.
