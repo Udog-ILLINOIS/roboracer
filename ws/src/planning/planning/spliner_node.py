@@ -15,14 +15,23 @@ too close); the status says which, and consumers must pair the two by stamp
 (local_path_node does). OTWpntArray itself stays identical to ForzaETH's.
 
 STALE INPUTS. Nothing is published while the ego state or the obstacle array
-is stale, so a dead perception or localizer stack makes the planner output go
-stale downstream rather than keep reporting the last obstacles, or "clear",
-forever. The ego state is checked by its own stamp (frenet_guard.ego_problem:
-non-finite, older than max_ego_age, or missing); the obstacle array by time
-since arrival, older than max_input_age (node clock). The gate is stale_inputs().
+is older than max_input_age (time since arrival, node clock), so a dead
+perception or localizer stack makes the planner output go stale downstream
+rather than keep reporting the last obstacles, or "clear", forever.
+
+TRAILING (trail_obs_topic set; off by default). For obs_topic =
+/collision_prediction/obstacles. Until collision_prediction first publishes, and
+while its force_trailing (force_trailing_topic) is fresh and True, the node
+plans on the tracked obstacles from trail_obs_topic instead, and never starts an
+evasion around a moving one (spliner.trail). The car can then start from
+standing: it trails the opponent, which lets the opponent GP learn, which lets
+collision_prediction publish. local_path_node is unchanged, and so is what
+stops the car: NO_ROOM and TOO_CLOSE still mean stop, and every mode needs
+fresh inputs (spliner.plan_inputs; the ego state also by its own stamp, frenet_guard.ego_problem). An evasion committed on the regions is
+kept to its end if force_trailing flickers on mid-way; it is still released by
+the usual conditions against the regions.
 """
 
-import math
 import os
 
 import numpy as np
@@ -33,16 +42,18 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from visualization_msgs.msg import Marker
 
+from std_msgs.msg import Bool
+
 from f1t_msgs.msg import ObstacleArray, OTWpntArray, PlannerStatus, Wpnt
 from planning.frenet import FrenetConverter
 from planning.frenet_guard import ego_problem
-from planning.spliner import Spliner, SplinerParams
+from planning.spliner import REGIONS, Spliner, SplinerParams, plan_inputs, trail
 
 
 class SplinerNode(Node):
 
-    def __init__(self, **kwargs):
-        super().__init__('spliner_node', **kwargs)   # kwargs: Node's, e.g. parameter_overrides (tests)
+    def __init__(self):
+        super().__init__('spliner_node')
         p = lambda n, v: self.declare_parameter(n, v).value
 
         tracks_dir = p('tracks_dir', os.environ.get('TRACKS_DIR',
@@ -57,6 +68,10 @@ class SplinerNode(Node):
         marker_topic = p('marker_topic', '/planner/avoidance/markers')
         self.map_frame = p('map_frame', 'map')
         rate = float(p('rate', 20.0))
+        trail_topic = p('trail_obs_topic', '')         # '' = no trailing mode (old behaviour)
+        force_topic = p('force_trailing_topic', '/collision_prediction/force_trailing')
+        self.trail_gap = float(p('trail_gap', 2.0))    # m, nose to a moving obstacle's s_start
+        self.trailing = bool(trail_topic)
 
         if not track_name:
             raise RuntimeError('spliner_node needs the track_name parameter')
@@ -87,10 +102,17 @@ class SplinerNode(Node):
 
         self.ego_s = None
         self.ego_d = 0.0
-        self.ego = None         # (s, d, stamp in seconds) of the last ego message; see stale_inputs()
-        self.max_ego_age = float(p('max_ego_age', 0.2))   # s; a stale ego state is not planned from
+        self.ego = None         # (s, d, stamp in seconds) of the last ego message; see ego_gate()
+        self.max_ego_age = float(p('max_ego_age', 0.2))   # s; a stale-stamped ego state is not planned from
+        self.ego_received = None
         self.obstacles = []
         self.obstacles_received = None
+        self.perceived = []
+        self.perceived_received = None
+        self.force = None
+        self.force_received = None
+        self.last_mode = None
+        self.committed_on_regions = False
         self.last_stale = None
         self.planner = Spliner(self.conv, self.params)   # commits to an evasion once begun
         self.side = None
@@ -103,6 +125,9 @@ class SplinerNode(Node):
         self.marker_pub = self.create_publisher(Marker, marker_topic, 10)
         self.create_subscription(Odometry, ego_topic, self.ego_cb, 10)
         self.create_subscription(ObstacleArray, obs_topic, self.obs_cb, 10)
+        if self.trailing:
+            self.create_subscription(ObstacleArray, trail_topic, self.perceived_cb, 10)
+            self.create_subscription(Bool, force_topic, self.force_cb, 10)
         self.create_timer(1.0 / rate, self.tick)
 
         self.get_logger().info(
@@ -112,10 +137,16 @@ class SplinerNode(Node):
     def now(self):
         return self.get_clock().now().nanoseconds * 1e-9
 
+    def ego_gate(self):
+        """Why the ego state cannot be planned from (non-finite, stale by its stamp, or missing), or None."""
+        s, d, stamp = self.ego if self.ego is not None else (float('nan'), float('nan'), None)
+        return ego_problem(s, d, stamp, self.now(), self.max_ego_age)
+
     def ego_cb(self, msg):
-        s = float(msg.pose.pose.position.x)
-        d = float(msg.pose.pose.position.y)
-        self.ego = (s, d, msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
+        self.ego_received = self.now()
+        self.ego_s = float(msg.pose.pose.position.x)
+        self.ego_d = float(msg.pose.pose.position.y)
+        self.ego = (self.ego_s, self.ego_d, msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
         expect = f'frenet/{self.reference}'
         if msg.header.frame_id and msg.header.frame_id != expect and not self.warned_frame:
             self.warned_frame = True
@@ -128,21 +159,22 @@ class SplinerNode(Node):
         self.obstacles = list(msg.obstacles)
         self.obstacles_received = self.now()
 
-    def stale_inputs(self):
-        """Why the inputs cannot be planned on, or None. See STALE INPUTS."""
-        now = self.now()
-        s, d, stamp = self.ego if self.ego is not None else (float('nan'), float('nan'), None)
-        reason = ego_problem(s, d, stamp, now, self.max_ego_age)
-        if reason is not None:
-            return reason
-        if self.obstacles_received is None:
-            return 'no obstacle array yet'
-        if now - self.obstacles_received > self.max_input_age:
-            return f'obstacle array {now - self.obstacles_received:.2f} s old'
-        return None
+    def perceived_cb(self, msg):
+        self.perceived = list(msg.obstacles)
+        self.perceived_received = self.now()
+
+    def force_cb(self, msg):
+        self.force = bool(msg.data)
+        self.force_received = self.now()
 
     def tick(self):
-        stale = self.stale_inputs()
+        ego_reason = self.ego_gate()
+        if ego_reason is not None:
+            mode, stale = None, ego_reason      # a stale or non-finite ego state stops planning (AGENTS.md)
+        else:
+            mode, stale = plan_inputs(self.now(), self.max_input_age, self.ego_received,
+                                      self.obstacles_received, self.trailing,
+                                      self.perceived_received, self.force, self.force_received)
         if stale != self.last_stale:
             if stale:
                 self.get_logger().error(f'not planning: {stale}')
@@ -151,9 +183,20 @@ class SplinerNode(Node):
             self.last_stale = stale
         if stale:
             return
-        self.ego_s, self.ego_d = self.ego[0], self.ego[1]
 
-        result = self.planner.step(self.ego_s, self.ego_d, self.obstacles)
+        if self.trailing and mode != self.last_mode:
+            what = ('the collision regions' if mode == REGIONS
+                    else f'the tracked obstacles, trailing ({mode})')
+            self.get_logger().warn(f'planning on {what}')
+            self.last_mode = mode
+        if mode == REGIONS or (self.planner.committed is not None and self.committed_on_regions):
+            result = self.planner.step(self.ego_s, self.ego_d, self.obstacles)
+            self.committed_on_regions = self.planner.committed is not None
+        else:
+            statics = [o for o in self.perceived if o.is_static]
+            result = trail(self.planner.step(self.ego_s, self.ego_d, statics), self.ego_s,
+                           self.perceived, self.conv, self.params, self.trail_gap, mode)
+            self.committed_on_regions = False
         s, d, v, side, note = result.s, result.d, result.v, result.side, result.note
         if result.released:
             self.get_logger().warn(f'evasion released: {result.released}; now {result.status}')
