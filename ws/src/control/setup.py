@@ -32,6 +32,7 @@ setup(
             'wall_follow_node = control.wall_follow_node:main',
             'lap_logger_node = control.lap_logger_node:main',
             'lap_report = control.lap_report:main',
+            'slip_monitor_node = control.slip_monitor_node:main',
         ],
     },
 )
