@@ -100,7 +100,7 @@ def track(tmp_path_factory):
                np.column_stack((xy, np.full(len(th), W_RIGHT), np.full(len(th), W_LEFT))),
                delimiter=',', header='x_m,y_m,w_tr_right_m,w_tr_left_m')
     s_col = np.arange(len(th)) * (2 * np.pi * R_T / len(th))
-    # TUM psi is measured from +y, so the anticlockwise tangent at angle th is psi = th
+    # psi_rad in TUM convention (yaw - pi/2), as build_raceline writes it; yaw here is th + pi/2
     np.savetxt(d / 'raceline.csv',
                np.column_stack((s_col, xy[:, 0], xy[:, 1], th,
                                 np.full(len(th), 1 / R_T), np.full(len(th), 5.0),
@@ -144,6 +144,64 @@ def test_velocity_tangential_and_lateral(track):
     assert (s_dot, d_dot) == pytest.approx((4.0, 0.0), abs=1e-6)
     s_dot, d_dot = track.velocity_to_frenet(10.0, 0.0, -2 * np.sin(psi), 2 * np.cos(psi))
     assert (s_dot, d_dot) == pytest.approx((0.0, 2.0), abs=1e-6)
+
+
+def _true_tangent(s):
+    """The fixture circle's tangent at arc length s, from geometry alone (anticlockwise)."""
+    th = s / R_T
+    return np.array([-np.sin(th), np.cos(th)])
+
+
+def test_heading_is_ros_yaw_of_the_geometry(track):
+    """Not self-referential: compared with the circle, not with heading_at. The fixture holds
+    TUM psi = th; ROS yaw is th + pi/2. Before the fix this was off by a quarter turn."""
+    s = np.linspace(0, track.length, 50, endpoint=False)
+    expect = s / R_T + np.pi / 2
+    assert np.max(np.abs(np.angle(np.exp(1j * (track.heading_at(s) - expect))))) < 1e-2
+
+
+@pytest.mark.parametrize('s', [0.0, 3.0, 10.0, 21.0])
+def test_driving_along_the_line_is_all_vs_and_across_it_all_vd(track, s):
+    """A car at 3 m/s along the true tangent reports vs 3, vd 0; across it (left), the reverse.
+    Before the fix the first read vs 0, vd 3."""
+    t = _true_tangent(s)
+    left = np.array([-t[1], t[0]])
+    assert track.velocity_to_frenet(s, 0.0, *(3.0 * t)) == pytest.approx((3.0, 0.0), abs=0.02)
+    assert track.velocity_to_frenet(s, 0.0, *(3.0 * left)) == pytest.approx((0.0, 3.0), abs=0.02)
+
+
+def test_to_cartesian_offsets_across_the_line(track):
+    """d is lateral: (s, d) lands d metres from the centre's radius, not along the line."""
+    s = np.linspace(0, track.length, 30, endpoint=False)
+    for d in (0.5, -0.5):
+        x, y = track.to_cartesian(s, d)
+        assert np.hypot(x, y) == pytest.approx(R_T - d, abs=0.01)   # anticlockwise: left is inside
+        s2, d2 = track.to_frenet(x, y)
+        assert d2 == pytest.approx(d, abs=0.01)
+        assert np.abs(track.ds(s, s2)) == pytest.approx(0.0, abs=0.01)
+
+
+def _write_circle_raceline(path, psi):
+    th = np.linspace(0, 2 * np.pi, 200, endpoint=False)
+    np.savetxt(path, np.column_stack((th * R_T, R_T * np.cos(th), R_T * np.sin(th), psi(th),
+                                      np.full(200, 1 / R_T), np.full(200, 5.0), np.zeros(200))),
+               delimiter=';', header='s_m; x_m; y_m; psi_rad; kappa_radpm; vx_mps; ax_mps2')
+
+
+def test_ros_yaw_raceline_is_accepted_with_a_warning(tmp_path):
+    """Hand-made files (tracks/circle) hold ROS yaw; they keep working, but say so."""
+    path = tmp_path / 'raceline.csv'
+    _write_circle_raceline(path, lambda th: th + np.pi / 2)
+    with pytest.warns(UserWarning, match='already ROS yaw'):
+        conv = FrenetConverter.from_raceline(str(path))
+    assert conv.heading_at(0.0) == pytest.approx(np.pi / 2, abs=1e-2)
+
+
+def test_raceline_heading_in_neither_convention_is_refused(tmp_path):
+    path = tmp_path / 'raceline.csv'
+    _write_circle_raceline(path, lambda th: th + 1.3)
+    with pytest.raises(ValueError, match='neither convention'):
+        FrenetConverter.from_raceline(str(path))
 
 
 def test_progress_rate_is_corrected_for_curvature(track):
@@ -210,3 +268,48 @@ def test_non_finite_point_is_rejected_not_projected():
         conv.to_frenet(float('nan'), 1.0)
     with pytest.raises(ValueError, match='non-finite'):
         conv.to_frenet(1.0, float('inf'))
+
+
+# ---- round trip on a TUM-format raceline.csv, non-circular (heading convention must not double or drop)
+
+def _ellipse_tum_raceline(tmp_path, a=12.0, b=6.0, n=400):
+    """A closed ellipse written as build_raceline writes a raceline: psi = yaw - pi/2 (TUM, 0 along +y),
+    the repeated closing row, and the header. Returns (path, the analytic ROS yaw at each row)."""
+    t = np.linspace(0.0, 2 * np.pi, n + 1)                     # last row repeats the first
+    x, y = a * np.cos(t), b * np.sin(t)
+    tx, ty = -a * np.sin(t), b * np.cos(t)                      # analytic tangent
+    yaw = np.arctan2(ty, tx)                                    # ROS yaw, 0 along +x
+    psi = np.mod(yaw - np.pi / 2 + np.pi, 2 * np.pi) - np.pi    # TUM heading
+    s = np.concatenate(([0.0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))))
+    kappa = np.full(n + 1, 0.0)
+    traj = np.column_stack((s, x, y, psi, kappa, np.full(n + 1, 2.0), np.zeros(n + 1)))
+    from planning.raceline import write_raceline
+    path = tmp_path / 'raceline.csv'
+    write_raceline(str(path), traj)
+    return str(path), yaw[:-1], x[:-1], y[:-1], s[:-1], a, b
+
+
+def test_tum_raceline_round_trip_heading_and_offsets(tmp_path):
+    path, yaw, x, y, s, a, b = _ellipse_tum_raceline(tmp_path)
+    conv = FrenetConverter.from_raceline(path)
+    # heading at the raceline's own points: exact against the analytic tangent (a double or missing
+    # +pi/2 would be off by 90 degrees and fail here)
+    for i in range(0, len(s), 25):
+        assert np.cos(conv.heading_at(s[i]) - yaw[i]) == pytest.approx(1.0, abs=1e-6)
+    # between points: the tangent to a 0.1 m spacing, within a small tolerance
+    for i in range(10, len(s) - 10, 37):
+        mid = 0.5 * (s[i] + s[i + 1])
+        ym = yaw[i] + 0.5 * np.angle(np.exp(1j * (yaw[i + 1] - yaw[i])))   # half a step, wrapped
+        assert np.cos(conv.heading_at(mid) - ym) == pytest.approx(1.0, abs=1e-3)
+    # offsets: to_cartesian(s, d) is d metres to the LEFT of the tangent (normal = (-sin yaw, cos yaw))
+    for i in range(0, len(s), 40):
+        for d in (-0.5, 0.4):
+            xo, yo = conv.to_cartesian(s[i], d)
+            assert xo == pytest.approx(x[i] - d * np.sin(yaw[i]), abs=5e-3)
+            assert yo == pytest.approx(y[i] + d * np.cos(yaw[i]), abs=5e-3)
+    # and the inverse closes the loop
+    sq = np.array([s[10], s[123], s[250]])
+    xq, yq = conv.to_cartesian(sq, 0.3)
+    s_back, d_back = conv.to_frenet(xq, yq)
+    np.testing.assert_allclose(d_back, 0.3, atol=5e-3)
+    np.testing.assert_allclose(s_back, sq, atol=5e-3)
