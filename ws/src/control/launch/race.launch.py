@@ -25,19 +25,22 @@ import os
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
-from launch.conditions import IfCondition, UnlessCondition
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node, SetParameter
 from launch_ros.substitutions import FindPackageShare
 
 from control.controller_blocks import resolve as resolve_controller
 from control.planner_blocks import node_params, resolve
+from perception.localizer_blocks import resolve as resolve_localizer
 from perception.tracks import track_dir
 
-def include(package, launch_file, args, condition=None):
-    return IncludeLaunchDescription(
-        PathJoinSubstitution([FindPackageShare(package), 'launch', launch_file]),
-        launch_arguments={a: LaunchConfiguration(a) for a in args}.items(), condition=condition)
+
+def localizer_block(context):
+    """The localizer block that localizer:= picks (perception/localizer_blocks.py)."""
+    localizer = resolve_localizer(LaunchConfiguration('localizer').perform(context))
+    return [IncludeLaunchDescription(
+        PathJoinSubstitution([FindPackageShare('perception'), 'launch', localizer.launch_file]),
+        launch_arguments=[(a, LaunchConfiguration(a)) for a in localizer.args])]
 
 
 def controller_and_planner(context):
@@ -69,8 +72,6 @@ def controller_and_planner(context):
 
 
 def generate_launch_description():
-    use_mcl = PythonExpression(["'", LaunchConfiguration('localizer'), "' == 'mcl'"])
-
     return LaunchDescription([
         DeclareLaunchArgument('use_sim_time', default_value='false',
                               description="true: every node runs on the sim's /clock (AutoDRIVE fast_bridge publishes it); "
@@ -93,7 +94,7 @@ def generate_launch_description():
         DeclareLaunchArgument('pass_line', default_value='true',
                               description='with a planner: pass line (solved around the obstacle, back onto the raceline); false: the eased shift'),
         DeclareLaunchArgument('localizer', default_value='cartographer',
-                              description='cartographer: pure localization on map.pbstream; mcl: particle filter on map.yaml'),
+                              description='localizer block (perception/localizer_blocks.py): cartographer (default) or mcl'),
         DeclareLaunchArgument('adaptive_lookahead', default_value='true',
                               description='cap the lookahead by the curvature of the raceline'),
         DeclareLaunchArgument('adaptive_lookahead_cut', default_value='0.1',
@@ -102,7 +103,6 @@ def generate_launch_description():
                               description='with adaptive_lookahead: but lookahead >= min_time x speed [s]'),
         DeclareLaunchArgument('max_lateral_accel', default_value='9.5',
                               description='grip limit [m/s^2]: speed capped so v^2 tan|steering| / wheelbase stays below; 0 = off'),
-        include('perception', 'localization.launch.py', ['track', 'use_sim_time'], UnlessCondition(use_mcl)),
-        include('perception', 'mcl.launch.py', ['track', 'use_sim_time'], IfCondition(use_mcl)),
+        OpaqueFunction(function=localizer_block),
         OpaqueFunction(function=controller_and_planner),
     ])
