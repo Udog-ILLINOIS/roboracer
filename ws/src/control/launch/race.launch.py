@@ -52,6 +52,10 @@ def localizer_block(context):
 
 def controller_and_planner(context):
     """The controller block (controller:=) and the planner block that planner:= (or avoid:=/segments:=) picks."""
+    try:
+        resolve_localizer(LaunchConfiguration('localizer').perform(context))
+    except ValueError:
+        return []   # localizer_block has shut the launch down: start nothing
     controller = resolve_controller(LaunchConfiguration('controller').perform(context))
     planner = resolve(**{a: LaunchConfiguration(a).perform(context) for a in ('planner', 'avoid', 'segments')})
     # the controller follows /local_path exactly when a planner node runs
