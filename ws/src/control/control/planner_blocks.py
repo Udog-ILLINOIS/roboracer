@@ -10,6 +10,10 @@ Contract every planner node meets: it takes the raceline (raceline_path), the ma
 (pose_topic), and publishes /local_path, one point per raceline point. pure_pursuit follows /local_path
 instead of the raceline whenever a planner other than none is running.
 
+Planned extension: a planner that reasons about obstacles as objects (the predictive spliner on the
+ForzaETH-style Obstacle/Wpnt messages) takes an obstacle array as a second input. The output stays one path
+on /local_path, so the controller side does not change.
+
 The old switches still work: avoid:=true means spliner, avoid:=true segments:=true means segments. Give
 either planner:= or avoid:=/segments:=, not both.
 
