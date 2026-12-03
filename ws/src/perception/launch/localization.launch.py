@@ -1,4 +1,4 @@
-"""ros2 launch perception localization.launch.py track:=<name>
+"""ros2 launch perception localization.launch.py track:=<name> [use_sim_time:=false]
 
 Cartographer pure localization against tracks/<name>/map.pbstream (frozen): TF map -> odom,
 /tracked_pose, and /map for visualization. localization_gate starts the localization trajectory
@@ -10,7 +10,7 @@ import os
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
-from launch_ros.actions import Node
+from launch_ros.actions import Node, SetParameter
 from launch_ros.substitutions import FindPackageShare
 
 from perception.tracks import track_dir
@@ -43,6 +43,10 @@ def nodes(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument('use_sim_time', default_value='false',
+                              description="true: every node runs on the sim's /clock (AutoDRIVE fast_bridge publishes it); "
+                                          'false (the real car): wall clock'),
+        SetParameter(name='use_sim_time', value=LaunchConfiguration('use_sim_time')),
         DeclareLaunchArgument('track', description='track name, loads tracks/<track>/map.pbstream'),
         OpaqueFunction(function=nodes),
     ])

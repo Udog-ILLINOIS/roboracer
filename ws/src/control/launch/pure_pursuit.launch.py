@@ -2,7 +2,7 @@
 
     ros2 launch control pure_pursuit.launch.py track:=<name> [pose_topic:=/localized_pose] [speed_scale:=0.5]
         [max_speed:=0.0] [avoid:=false] [adaptive_lookahead:=true] [adaptive_lookahead_cut:=0.1]
-        [adaptive_lookahead_min_time:=0.25]
+        [adaptive_lookahead_min_time:=0.25] [max_lateral_accel:=9.5] [use_sim_time:=false]
 
 Follows $TRACKS_DIR/<name>/raceline.csv (default ~/ws/tracks). Needs localization publishing pose_topic
 (/localized_pose: perception's localization_gate or mcl_node, so the car waits until it is localized).
@@ -13,13 +13,17 @@ cuts curves by at most about adaptive_lookahead_cut m; not below adaptive_lookah
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
-from launch_ros.actions import Node
+from launch_ros.actions import Node, SetParameter
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument('use_sim_time', default_value='false',
+                              description="true: every node runs on the sim's /clock (AutoDRIVE fast_bridge publishes it); "
+                                          'false (the real car): wall clock'),
+        SetParameter(name='use_sim_time', value=LaunchConfiguration('use_sim_time')),
         DeclareLaunchArgument('track', description='track name under ws/tracks/'),
         DeclareLaunchArgument('pose_topic', default_value='/localized_pose',
                               description='geometry_msgs/PoseStamped in the map frame, once localized'),
@@ -35,6 +39,8 @@ def generate_launch_description():
                               description='with adaptive_lookahead: corner cut [m], lookahead <= sqrt(2 cut / kappa)'),
         DeclareLaunchArgument('adaptive_lookahead_min_time', default_value='0.25',
                               description='with adaptive_lookahead: but lookahead >= min_time x speed [s]'),
+        DeclareLaunchArgument('max_lateral_accel', default_value='9.5',
+                              description='grip limit [m/s^2]: speed capped so v^2 tan|steering| / wheelbase stays below; 0 = off'),
         Node(
             package='control',
             executable='pure_pursuit_node',
@@ -50,6 +56,7 @@ def generate_launch_description():
                     LaunchConfiguration('adaptive_lookahead_cut'), value_type=float),
                 'adaptive_lookahead_min_time': ParameterValue(
                     LaunchConfiguration('adaptive_lookahead_min_time'), value_type=float),
+                'max_lateral_accel': ParameterValue(LaunchConfiguration('max_lateral_accel'), value_type=float),
             }],
         ),
     ])

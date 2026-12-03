@@ -39,7 +39,9 @@ Request (JSON; lengths m, angles rad, speeds m/s):
   opponent {s, d, v, length, width, gap}   raceline arc length, offset (left +) and speed; null = no opponent.
                                       gap: raceline metres ahead of the car (negative: behind), however far; then
                                       s only places it in the response. Without gap, the copy of s nearest the
-                                      car (so more than half a lap ahead reads as behind)
+                                      car (so more than half a lap ahead reads as behind).
+                                      profile_scale: the opponent drives the raceline's speed profile at this
+                                      fraction of its speed instead of constant v
   margins {m_s0, k_s, m_d}            prediction margins
   end_weights [w_v, w_beta, w_omega_z, w_n, w_xi]   terminal cost weights (scaled states)
   tolerances {n, xi, v}               end state vs raceline for feasibility
@@ -218,8 +220,30 @@ def plan(req, work):
             # nearest copy of the opponent's s to the car, so one just ahead is not a lap ahead
             s_opp = s_exact + (opp['s'] - s_exact + track.lap_rl / 2) % track.lap_rl - track.lap_rl / 2
 
-        def s_opp_at(t):     # raceline arc length, unwrapped
-            return s_opp + opp['v'] * np.asarray(t)
+        if opp.get('profile_scale'):
+            # the opponent drives the raceline's own speed profile, scaled: its raceline time runs at
+            # profile_scale x ours (opp['v'] unused)
+            rl_rows, lap = track.raceline
+            s_c = np.append(rl_rows[:, 0], lap)
+            v_c = np.maximum(np.append(rl_rows[:, 5], rl_rows[0, 5]), 0.1)
+            t_c = np.concatenate(([0.0], np.cumsum(2.0 * np.diff(s_c) / (v_c[:-1] + v_c[1:]))))
+            t_lap, scale = t_c[-1], float(opp['profile_scale'])
+
+            def t_of_s(s):
+                k = np.floor(np.asarray(s) / lap)
+                return k * t_lap + np.interp(np.asarray(s) - k * lap, s_c, t_c)
+
+            def s_of_t(t):
+                k = np.floor(np.asarray(t) / t_lap)
+                return k * lap + np.interp(np.asarray(t) - k * t_lap, t_c, s_c)
+
+            t_opp0 = float(t_of_s(s_opp))
+
+            def s_opp_at(t):     # raceline arc length, unwrapped
+                return s_of_t(t_opp0 + scale * np.asarray(t, dtype=float))
+        else:
+            def s_opp_at(t):     # raceline arc length, unwrapped
+                return s_opp + opp['v'] * np.asarray(t)
 
         def n_opp_at(t):     # the opponent's own offset at time t, not the raceline's where we are
             return track.n_at(track.ref_of_rl(s_opp_at(t))) + opp['d']

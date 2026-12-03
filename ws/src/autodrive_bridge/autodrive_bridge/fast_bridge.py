@@ -17,6 +17,29 @@ At each one the bridge replies zeros for reset_frames frames, whatever commands 
 
 Subscribed:
   throttle_command, steering_command, /autodrive/reset_command
+
+Stamps: when the sim's frames carry 'V1 Sim Time' (our TrackSelect plugin's CarLink), every message of a
+frame is stamped with the sim's own time of that frame, kept on the ROS clock by an offset (SimClock).
+A frame hitch (the sim's main thread stalls 50-400 ms, then catches up) then shows up as the real
+time step between two frames, not as a burst of frames arriving ~1 ms apart: stamped with the arrival
+time, the frames around a hitch made wheel odometry read 0.7 then 4.8 m/s at 2.5 m/s and put a ~9 deg
+heading error into the pose, which steered the car off its line (grip-loss crashes, 2026-11-11). Without
+'V1 Sim Time' (the sim's stock Socket) the arrival time is used, as before.
+
+Sim clock (use_sim_time:=true, off by default; the real car never sets it): the bridge publishes
+rosgraph_msgs/Clock on /clock from 'V1 Sim Time', once per frame and before the frame's other messages,
+and stamps every message with that raw sim time (no SimClock offset), so every node started with
+use_sim_time:=true (getup.sh, go.sh -> race.sh use_sim_time:=true) runs on the sim's clock: a sim freeze
+stops the stack's time too, and pure pursuit no longer refuses the first poses after it as stale.
+Parameter publish_clock (default: the node's use_sim_time) publishes /clock; either one stamps with raw
+sim time. /clock is strictly increasing: a frame with no sim step gets +1 us, and a frame whose sim time
+went back (the sim app restarted: Unity's time starts at 0 again) is logged and /clock continues from
+where it was (the sim time is rebased) instead of jumping back. Restarting the sim app (or the bridge
+after a sim restart, which starts /clock at the new, small sim time) still means restarting the stack:
+getup.sh, then go.sh. In this mode the bridge's command timeout (cmd_timeout) counts sim time too (only
+frames check it, so it cannot fire while the sim sends none anyway); the frame-rate stats, the scan
+republish rate and the teleport check keep the wall clock. Sim time mode needs 'V1 Sim Time' in the
+frames (CarLink); a frame without it is skipped (logged; still answered), so the stack's clock stands still.
 """
 import base64
 import errno
@@ -41,6 +64,7 @@ from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import Imu, JointState, LaserScan, Image
+from rosgraph_msgs.msg import Clock
 from std_msgs.msg import Bool, Float32, Int32, String
 
 from autodrive_bridge.single_instance import exit_with_parent
@@ -51,6 +75,45 @@ GRAVITY = 9.80665   # m/s^2
 
 def vec(s):
     return np.fromstring(s, dtype=float, sep=' ')
+
+
+class SimClock:
+    """ROS stamps from the sim's frame time: stamp = sim time + offset, so the stamp step between two
+    frames is their sim time step (a frame hitch is the real time it took, not a burst of frames).
+
+    offset tracks the transport delay: it drops at once to a smaller (arrival - sim time) lag, so stamps
+    never lie in the future. When the lag grows (Unity caps a hitch frame's time step at its
+    maximumDeltaTime, so sim time falls behind the clock a little per long hitch) the offset follows by
+    at most `slew` x the frame's sim step (`fast_slew` while more than `fast_after` s behind, so stamps
+    are never stale long enough for pure pursuit's max_pose_age): stamp steps stay within a few % of
+    the sim steps instead of jumping. Only a lag larger than `resync` s (the app paused or in the
+    background) resets it at once.
+    Stamps are strictly increasing (a frame with no sim step, e.g. a paused clock, gets +1 us)."""
+
+    def __init__(self, slew=0.05, fast_slew=0.1, fast_after=0.1, resync=2.0):
+        self.offset = None
+        self.slew, self.fast_slew, self.fast_after = slew, fast_slew, fast_after
+        self.resync = resync
+        self.last = None
+        self.last_stamp = None
+
+    def stamp(self, sim_t, now):
+        """Seconds on the ROS clock for a frame of sim time sim_t that arrived at now (both s)."""
+        if self.last is not None and sim_t < self.last:   # the sim restarted its clock (new app)
+            self.offset = self.last = self.last_stamp = None
+        step = 0.0 if self.last is None else sim_t - self.last
+        self.last = sim_t
+        lag = now - sim_t
+        if self.offset is None or lag < self.offset or lag - self.offset > self.resync:
+            self.offset = lag
+        elif lag > self.offset:
+            rate = self.fast_slew if lag - self.offset > self.fast_after else self.slew
+            self.offset += min(lag - self.offset, rate * step)
+        t = sim_t + self.offset
+        if self.last_stamp is not None and t <= self.last_stamp:
+            t = self.last_stamp + 1e-6
+        self.last_stamp = t
+        return t
 
 
 def is_jump(prev, cur, slack=1.0, margin=1.5):
@@ -85,6 +148,15 @@ class FastBridge:
         self.cmd_timeout = p('cmd_timeout', 0.5).value   # s without a command -> reply zeros (stops the car)
         self.publish_restricted_topics = p('publish_restricted_topics', True).value
         self.publish_camera = p('publish_camera', False).value
+        # stamp with the sim's frame time when the frame carries it (see SimClock); false: arrival time
+        self.use_sim_time_stamps = p('sim_time_stamps', True).value
+        self.sim_clock = SimClock()
+        # Sim clock mode (module docstring): /clock from 'V1 Sim Time', every stamp the raw sim time
+        self.use_sim_time = bool(self.node.get_parameter('use_sim_time').value)
+        self.publish_clock = bool(p('publish_clock', self.use_sim_time).value)
+        self.raw_sim_stamps = self.use_sim_time or self.publish_clock
+        self.clock_rebase = 0.0       # s added to 'V1 Sim Time' after the sim restarted its clock
+        self.frame_t = None           # s, sim clock of the latest frame (raw_sim_stamps), for cmd_timeout
         qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
                          history=HistoryPolicy.KEEP_LAST, depth=1)
         n = self.node
@@ -112,6 +184,12 @@ class FastBridge:
                 'last_lap_time': n.create_publisher(Float32, ns + '/last_lap_time', qos),
                 'best_lap_time': n.create_publisher(Float32, ns + '/best_lap_time', qos),
             })
+        self.clock_pub = n.create_publisher(Clock, '/clock', QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=1)) \
+            if self.publish_clock else None
+        if self.raw_sim_stamps:
+            n.get_logger().info('sim clock: stamps are the sim\'s time' + (', published on /clock' if self.clock_pub
+                                                                            else ' (/clock not published here)'))
         # depth 10: the reset command's event and its teleport frame's event come a few frames apart
         self.reset_pub = n.create_publisher(String, ns + '/sim_reset', 10)
 
@@ -120,7 +198,7 @@ class FastBridge:
         self.lock = threading.Lock()
         self.throttle_cmd = 0.0
         self.steering_cmd = 0.0
-        self.last_cmd_t = 0.0
+        self.last_cmd_t = -math.inf   # cmd_clock() of the last command
         self.reset_left = 0           # frames still to reply 'V1 Reset' True
         self.zero_left = 0            # frames still to reply zeros (reset or respawn), whatever commands arrive
         self.reset_reason = None      # reset command, announced with the next frame
@@ -143,12 +221,19 @@ class FastBridge:
     def _throttle_cb(self, msg):
         with self.lock:
             self.throttle_cmd = finite_or_zero(float(msg.data))
-            self.last_cmd_t = time.monotonic()
+            self.last_cmd_t = self.cmd_clock()
 
     def _steering_cb(self, msg):
         with self.lock:
             self.steering_cmd = finite_or_zero(float(msg.data))
-            self.last_cmd_t = time.monotonic()
+            self.last_cmd_t = self.cmd_clock()
+
+    def cmd_clock(self):
+        """The clock cmd_timeout counts on: the latest frame's sim time in sim clock mode (a sim freeze is not
+        a command gap: pure pursuit gets no poses while the sim sends no frames), else the wall clock."""
+        if self.raw_sim_stamps:
+            return self.frame_t if self.frame_t is not None else 0.0
+        return time.monotonic()
 
     def _reset_cb(self, msg):
         if msg.data:
@@ -174,15 +259,27 @@ class FastBridge:
             zero = self.zero_left > 0
             if zero:
                 self.zero_left -= 1
-            if zero or self.stopping or time.monotonic() - self.last_cmd_t > self.cmd_timeout:
+            if zero or self.stopping or self.cmd_clock() - self.last_cmd_t > self.cmd_timeout:
                 self.throttle_cmd = self.steering_cmd = 0.0
             return {'V1 Throttle': str(self.throttle_cmd),
                     'V1 Steering': str(self.steering_cmd),
                     'V1 Reset': str(reset)}
 
     def on_frame(self, d):
+        """One sim frame in, the command reply out. A frame missing a field (CarLink leaves out a sensor
+        that is not there yet, e.g. the lidar's first scan right after a scene load) is skipped, but still
+        answered: without a reply the sim's link sees no frames and drops the connection."""
+        try:
+            return self._on_frame(d)
+        except (KeyError, ValueError, TypeError) as e:
+            self.node.get_logger().warning(f'frame skipped: {e!r} missing or malformed', throttle_duration_sec=2.0)
+            return self._reply()
+
+    def _on_frame(self, d):
         t_in = time.perf_counter()
-        stamp = self.node.get_clock().now().to_msg()
+        stamp = self.frame_stamp(d)
+        if stamp is None:   # sim clock mode, no sim time in the frame (logged): publish nothing, still reply
+            return self._reply()
         P = self.pub
         # Restricted only: without ground truth the gate would restart a respawned car at the map origin.
         seen = self.sim_reset(d) if self.publish_restricted_topics else None
@@ -261,6 +358,60 @@ class FastBridge:
         reply = self._reply()
         self._stats(t_in)
         return reply
+
+    def frame_stamp(self, d):
+        """The frame's ROS stamp: the sim's frame time on the ROS clock if the frame has 'V1 Sim Time'.
+        In sim clock mode the raw sim time (rebased after a sim restart), also published on /clock here,
+        before any other message of the frame."""
+        if self.raw_sim_stamps:
+            return self.sim_clock_stamp(d)
+        now = self.node.get_clock().now()
+        sim_t = d.get('V1 Sim Time') if self.use_sim_time_stamps else None
+        if sim_t is None:
+            return now.to_msg()
+        try:
+            t = self.sim_clock.stamp(float(sim_t), now.nanoseconds * 1e-9)
+        except (TypeError, ValueError):
+            return now.to_msg()
+        msg = now.to_msg()
+        msg.sec = int(math.floor(t))
+        msg.nanosec = min(int((t - msg.sec) * 1e9), 999_999_999)
+        return msg
+
+    def sim_clock_stamp(self, d):
+        """Sim clock mode: the frame's sim time as a stamp, strictly increasing, published on /clock; None
+        (logged) if the frame has no valid 'V1 Sim Time'."""
+        sim_t = d.get('V1 Sim Time')
+        try:
+            sim_t = float(sim_t)
+        except (TypeError, ValueError):
+            sim_t = None
+        if sim_t is None or not math.isfinite(sim_t):
+            self.node.get_logger().error(
+                "use_sim_time / publish_clock: this frame has no valid 'V1 Sim Time' (the sim's stock Socket, not "
+                "CarLink?): frame skipped, the stack's clock stands still", throttle_duration_sec=5.0)
+            return None
+        t = sim_t + self.clock_rebase
+        last = self.frame_t
+        if last is not None and t <= last:
+            if t < last - 1e-3:   # sim time went back: the sim app restarted (Unity's time starts at 0 again)
+                self.node.get_logger().error(
+                    f'sim time went back from {last:.3f} to {t:.3f} s (the sim app restarted?): /clock continues '
+                    f'from {last:.3f} s; restart the stack (getup.sh, then go.sh)')
+                self.clock_rebase += last - t
+            t = last + 1e-6   # no sim step (paused clock): stamps stay strictly increasing
+        self.frame_t = t
+        stamp = self.to_stamp(t)
+        if self.clock_pub is not None:
+            self.clock_pub.publish(Clock(clock=stamp))
+        return stamp
+
+    @staticmethod
+    def to_stamp(t):
+        msg = Clock().clock
+        msg.sec = int(math.floor(t))
+        msg.nanosec = min(int(round((t - msg.sec) * 1e9)), 999_999_999)
+        return msg
 
     def sim_reset(self, d):
         """The reason if this frame shows a sim reset, else None: the collision count changed (a crash

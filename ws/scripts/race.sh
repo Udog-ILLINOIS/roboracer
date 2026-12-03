@@ -4,6 +4,7 @@
 #   ws/scripts/race.sh <name> [speed_scale:=0.5] [max_speed:=0.0] [pose_topic:=/localized_pose] [avoid:=false]
 #                          [localizer:=mcl]    particle filter on map.yaml instead of Cartographer localization
 #                          [adaptive_lookahead:=true]   lookahead capped by the raceline's curvature (default; :=false = speed term only)
+#                          [use_sim_time:=true]   every node on the sim's /clock (AutoDRIVE bridge started with it; go.sh passes it)
 #
 # Needs the bridge running and tracks/<name>/ from ws/scripts/map_track.sh <name>.
 # Resets the sim car first: localization starts from the pose mapping started from. The car waits

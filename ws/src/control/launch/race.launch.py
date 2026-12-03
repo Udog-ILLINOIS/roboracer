@@ -2,7 +2,7 @@
 
     ros2 launch control race.launch.py track:=<name> [speed_scale:=0.5] [max_speed:=0.0] [pose_topic:=/localized_pose]
         [avoid:=false] [localizer:=cartographer|mcl] [adaptive_lookahead:=true] [adaptive_lookahead_cut:=0.1]
-        [adaptive_lookahead_min_time:=0.25]
+        [adaptive_lookahead_min_time:=0.25] [max_lateral_accel:=9.5] [use_sim_time:=false]
 
 Needs tracks/<name>/map.pbstream (map.yaml for localizer:=mcl) and raceline.csv (ws/scripts/map_track.sh
 <name>), and the car at the pose mapping started from (ws/scripts/race.sh resets the sim car there).
@@ -15,6 +15,8 @@ pass_line:=false (with avoid:=true) goes round obstacles on the eased shift inst
 segments:=true (with avoid:=true) runs planning's segment_planner_node in its place: minimum-time segments.
 adaptive_lookahead:=true (the default) caps pure pursuit's lookahead by the curvature of the raceline ahead (see
 pure_pursuit_node), for tight corners at full speed.
+use_sim_time:=true runs every node (the included launches' too) on /clock: the AutoDRIVE sim's time, published
+by its fast_bridge started with use_sim_time:=true. Off by default: the real car runs on the wall clock.
 """
 import os
 
@@ -22,7 +24,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
-from launch_ros.actions import Node
+from launch_ros.actions import Node, SetParameter
 from launch_ros.substitutions import FindPackageShare
 
 from perception.tracks import track_dir
@@ -53,6 +55,11 @@ def generate_launch_description():
     use_mcl = PythonExpression(["'", LaunchConfiguration('localizer'), "' == 'mcl'"])
 
     return LaunchDescription([
+        DeclareLaunchArgument('use_sim_time', default_value='false',
+                              description="true: every node runs on the sim's /clock (AutoDRIVE fast_bridge publishes it); "
+                                          'false (the real car): wall clock'),
+        # first: a global parameter for every node after it, the included launches' too
+        SetParameter(name='use_sim_time', value=LaunchConfiguration('use_sim_time')),
         DeclareLaunchArgument('track', description='track name under ws/tracks/'),
         DeclareLaunchArgument('pose_topic', default_value='/localized_pose',
                               description="a localizer's PoseStamped in the map frame"),
@@ -72,10 +79,13 @@ def generate_launch_description():
                               description='with adaptive_lookahead: corner cut [m], lookahead <= sqrt(2 cut / kappa)'),
         DeclareLaunchArgument('adaptive_lookahead_min_time', default_value='0.25',
                               description='with adaptive_lookahead: but lookahead >= min_time x speed [s]'),
-        include('perception', 'localization.launch.py', ['track'], UnlessCondition(use_mcl)),
-        include('perception', 'mcl.launch.py', ['track'], IfCondition(use_mcl)),
+        DeclareLaunchArgument('max_lateral_accel', default_value='9.5',
+                              description='grip limit [m/s^2]: speed capped so v^2 tan|steering| / wheelbase stays below; 0 = off'),
+        include('perception', 'localization.launch.py', ['track', 'use_sim_time'], UnlessCondition(use_mcl)),
+        include('perception', 'mcl.launch.py', ['track', 'use_sim_time'], IfCondition(use_mcl)),
         include('control', 'pure_pursuit.launch.py', [
             'track', 'pose_topic', 'speed_scale', 'max_speed', 'avoid',
-            'adaptive_lookahead', 'adaptive_lookahead_cut', 'adaptive_lookahead_min_time']),
+            'adaptive_lookahead', 'adaptive_lookahead_cut', 'adaptive_lookahead_min_time',
+            'max_lateral_accel', 'use_sim_time']),
         OpaqueFunction(function=obstacle_spliner),
     ])

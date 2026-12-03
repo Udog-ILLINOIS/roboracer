@@ -31,6 +31,13 @@ withheld or lost) a timer sends stops at 20 Hz for stop_burst s, and Ctrl-C send
 adapter's speed ramp only brakes on a steady stream of stops, a lone one after a pause restarts it near
 the measured speed (close to cruise throttle).
 
+Grip limit (max_lateral_accel, m/s^2, 0 = off): the speed is capped so the steered arc stays within it,
+speed <= sqrt(max_lateral_accel * wheelbase / tan|steering|). A clean porto lap at speed_scale 1.0 commands
+at most ~8.9 m/s^2 (v^2 tan|steering| / wheelbase); after a sim frame hitch the car ran wide and pure
+pursuit asked 16-18 m/s^2 at the raceline's rising exit speed, past the tyres' grip: the front slid and the
+car hit the wall (2026-11-11, autodrive/truth_analysis.py). Slowing there brings the grip back so the car
+can make the turn it steers for, instead of pushing wider while the line keeps accelerating.
+
 avoid: steer on /local_path (planning's obstacle_spliner_node: the raceline's points shifted sideways
 around an obstacle, one per raceline point) instead of the raceline; speeds stay the raceline's. No
 path yet, a path older than max_path_age s, one of another length, or /local_path/valid false (no
@@ -90,6 +97,7 @@ class PurePursuit(Node):
         self.max_offset = p('max_offset', 3.0).value       # m from the line, farther = bad pose
         self.avoid = p('avoid', False).value               # follow /local_path instead of the raceline
         self.max_path_age = p('max_path_age', 0.5).value   # s
+        self.max_lateral_accel = p('max_lateral_accel', 9.5).value   # m/s^2, speed cap on the steered arc; 0 = off
         # vehicle geometry comes only from config/vehicle.yaml (pure_pursuit.launch.py loads it)
         self.max_steering_angle = p('max_steering_angle', Parameter.Type.DOUBLE).value
         self.wheelbase = p('wheelbase', Parameter.Type.DOUBLE).value
@@ -275,12 +283,23 @@ class PurePursuit(Node):
         steering = np.arctan(self.wheelbase * 2 * target_y / target_dist ** 2)
 
         speed = self.drive_speed(target)
+        steering = float(np.clip(steering, -self.max_steering_angle, self.max_steering_angle))
+        if self.max_lateral_accel > 0 and np.isfinite(steering):
+            tan = abs(np.tan(steering))
+            if tan > 1e-6:
+                v_grip = np.sqrt(self.max_lateral_accel * self.wheelbase / tan)
+                if speed > v_grip:
+                    self.get_logger().warning(
+                        f'grip limit: {np.degrees(steering):+.1f} deg at {speed:.2f} m/s is '
+                        f'{speed ** 2 * tan / self.wheelbase:.1f} m/s^2 > {self.max_lateral_accel} m/s^2: '
+                        f'speed {v_grip:.2f} m/s', throttle_duration_sec=0.5)
+                    speed = float(v_grip)
         if not (np.isfinite(steering) and np.isfinite(speed)):
             return self.stop(f'non-finite command: steering {steering}, speed {speed}')
         drive = AckermannDriveStamped()
         drive.header.stamp = self.get_clock().now().to_msg()
         drive.header.frame_id = 'base_link'
-        drive.drive.steering_angle = float(np.clip(steering, -self.max_steering_angle, self.max_steering_angle))
+        drive.drive.steering_angle = steering
         drive.drive.speed = float(speed)
         self.drive_pub.publish(drive)
 
