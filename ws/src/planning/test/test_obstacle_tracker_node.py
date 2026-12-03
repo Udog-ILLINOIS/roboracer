@@ -89,14 +89,43 @@ def test_an_empty_input_still_publishes(node):
     assert len(sent) == 1 and sent[0].obstacles == []
 
 
+def ego_at(n, s, age=0.0):
+    """An ego message at arc length s, stamped `age` seconds before the node's clock."""
+    ego = Odometry()
+    ego.pose.pose.position.x = s
+    now = n.get_clock().now().nanoseconds * 1e-9 - age
+    ego.header.stamp.sec = int(now)
+    ego.header.stamp.nanosec = int((now - int(now)) * 1e9)
+    return ego
+
+
 def test_ego_s_orders_the_dynamic_obstacles(node):
     n, sent = node
-    ego = Odometry()
-    ego.pose.pose.position.x = 20.0
-    n.ego_cb(ego)
+    n.ego_cb(ego_at(n, 20.0))
     for k in range(30):
         t = 10.0 + 0.025 * k
         n.detections_cb(detections(t, [(10.0 + 2 * 0.025 * k, 0.3), (25.0 + 2 * 0.025 * k, -0.3)]))
     out = sent[-1].obstacles
     assert len(out) == 2
     assert out[0].s_center > 20.0                     # the one just ahead of the ego comes first
+
+
+def test_stale_ego_withholds_the_output(node):
+    """AGENTS.md: a stale ego state stops the output for that input; the next fresh one resumes it."""
+    n, sent = node
+    n.ego_cb(ego_at(n, 20.0, age=1.0))            # 1 s old, limit 0.2 s
+    n.detections_cb(detections(10.0, [(5.0, 0.1)]))
+    assert sent == []
+    n.ego_cb(ego_at(n, 20.0, age=0.0))
+    n.detections_cb(detections(10.025, [(5.05, 0.1)]))
+    assert len(sent) == 1
+
+
+def test_non_finite_detection_is_dropped_not_tracked(node):
+    n, sent = node
+    msg = detections(10.0, [(5.0, 0.1), (6.0, -0.2)])
+    msg.obstacles[0].s_center = float('nan')
+    n.detections_cb(msg)
+    assert len(sent) == 1
+    for o in sent[0].obstacles:
+        assert all(np.isfinite(getattr(o, f)) for f in ('s_center', 'd_center', 'vs', 'vd'))

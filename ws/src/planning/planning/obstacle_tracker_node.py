@@ -17,6 +17,7 @@ header.frame_id names the reference line its s and d are measured against; it mu
 match the reference this node was given or the lap length is wrong.
 """
 
+import math
 import os
 
 import rclpy
@@ -26,6 +27,7 @@ from rclpy.node import Node
 
 from f1t_msgs.msg import Obstacle, ObstacleArray
 from planning.frenet import FrenetConverter
+from planning.frenet_guard import ego_problem
 from planning.obstacle_tracker import ObstacleTracker, TrackerParams
 
 FIELDS = ('s_start', 's_end', 'd_right', 'd_left', 's_center', 'd_center', 'size',
@@ -58,7 +60,9 @@ class ObstacleTrackerNode(Node):
         else:
             conv = FrenetConverter.from_centerline(os.path.join(track_dir, 'centerline.csv'))
         self.tracker = ObstacleTracker(conv, params)
-        self.ego_s = None
+        self.ego_seen = None        # (s, stamp seconds) of the last ego message; None until one arrives
+        self.max_ego_age = float(p('max_ego_age', 0.2))   # s; stale ego withholds the output
+        self.last_problem = None
         self.warned_frame = False
 
         self.pub = self.create_publisher(ObstacleArray, out_topic, 10)
@@ -70,7 +74,8 @@ class ObstacleTrackerNode(Node):
             f'coast {params.max_misses}')
 
     def ego_cb(self, msg):
-        self.ego_s = float(msg.pose.pose.position.x)
+        self.ego_seen = (float(msg.pose.pose.position.x),
+                         msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
 
     def detections_cb(self, msg):
         expect = f'frenet/{self.reference}'
@@ -79,8 +84,23 @@ class ObstacleTrackerNode(Node):
             self.get_logger().error(
                 f'detections are measured against {msg.header.frame_id}, this node uses '
                 f'{expect}: s wraps at the wrong lap length.')
+        if self.ego_seen is None:
+            ego_s = None            # no ego yet: the tracker runs unordered, as before
+        else:
+            ego_s, ego_stamp = self.ego_seen
+            now = self.get_clock().now().nanoseconds * 1e-9
+            problem = ego_problem(ego_s, 0.0, ego_stamp, now, self.max_ego_age)
+            if problem is not None:
+                # withhold: a stale ego state would order the obstacles on an old s (AGENTS.md: stop on stale)
+                if problem != self.last_problem:
+                    self.get_logger().warning(f'obstacle output withheld: ego state {problem}')
+                    self.last_problem = problem
+                return
+            self.last_problem = None
+        # a non-finite detection is dropped, not tracked
+        obstacles = [o for o in msg.obstacles if all(math.isfinite(getattr(o, f)) for f in FIELDS)]
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        tracked = self.tracker.step(msg.obstacles, stamp, self.ego_s)
+        tracked = self.tracker.step(obstacles, stamp, ego_s)
         out = ObstacleArray()
         out.header = msg.header
         out.obstacles = [self._to_msg(o) for o in tracked]
