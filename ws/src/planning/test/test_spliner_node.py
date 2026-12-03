@@ -9,6 +9,8 @@ rclpy = pytest.importorskip('rclpy')
 from nav_msgs.msg import Odometry  # noqa: E402
 from rclpy.parameter import Parameter  # noqa: E402
 
+from f1t_msgs.msg import ObstacleArray  # noqa: E402
+
 import planning.spliner_node as sn  # noqa: E402
 from planning.spliner import CLEAR, PlanResult  # noqa: E402
 
@@ -51,6 +53,8 @@ def node(ros, tracks, monkeypatch):
     n = sn.SplinerNode(parameter_overrides=[Parameter('tracks_dir', value=str(tracks)),
                                             Parameter('track_name', value='ring'),
                                             Parameter('max_ego_age', value=0.2)])
+    # plan_inputs needs a fresh obstacle array as well as the ego state (no array = withheld)
+    n.obs_cb(ObstacleArray())
     n.plan_calls = calls
     yield n
     n.destroy_node()
