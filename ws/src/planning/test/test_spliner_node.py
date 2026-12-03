@@ -10,6 +10,7 @@ from nav_msgs.msg import Odometry  # noqa: E402
 from rclpy.parameter import Parameter  # noqa: E402
 
 import planning.spliner_node as sn  # noqa: E402
+from planning.spliner import CLEAR, PlanResult  # noqa: E402
 
 R, N = 4.0, 200
 
@@ -41,11 +42,12 @@ def ros():
 def node(ros, tracks, monkeypatch):
     calls = []
 
-    def fake_plan(*args, **kwargs):
-        calls.append(args[:2])
-        return 0.0, 0.0, 0.0, None, 'test'
+    def fake_step(self, ego_s, ego_d, obstacles):
+        # the node plans through Spliner.step (the committed planner), not a module-level plan()
+        calls.append((ego_s, ego_d))
+        return PlanResult(status=CLEAR, note='test')
 
-    monkeypatch.setattr(sn, 'plan', fake_plan)
+    monkeypatch.setattr(sn.Spliner, 'step', fake_step)
     n = sn.SplinerNode(parameter_overrides=[Parameter('tracks_dir', value=str(tracks)),
                                             Parameter('track_name', value='ring'),
                                             Parameter('max_ego_age', value=0.2)])
