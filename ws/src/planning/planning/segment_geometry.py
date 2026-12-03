@@ -15,6 +15,8 @@ Every window is capped (cap_window): a C window on a track with few corners can 
 """
 import numpy as np
 
+from planning.vec2 import cross2
+
 
 def wrap_angle(a):
     return (np.asarray(a) + np.pi) % (2 * np.pi) - np.pi
@@ -38,7 +40,7 @@ def project_point(line_xy, s_line, pt, closed=True):
     dist = np.hypot(*(np.asarray(pt) - foot).T)
     j = int(np.argmin(dist))
     seg_len = np.sqrt(seg_len2[j])
-    d = np.cross(ab[j], np.asarray(pt) - a[j]) / seg_len
+    d = cross2(ab[j], np.asarray(pt) - a[j]) / seg_len
     return float(s_line[j] + u[j] * seg_len), float(d)
 
 

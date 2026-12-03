@@ -23,6 +23,8 @@ import time
 import numpy as np
 from scipy import ndimage
 
+from planning.vec2 import cross2
+
 HEADER = 's_m; x_m; y_m; psi_rad; kappa_radpm; vx_mps; ax_mps2'
 TUM_PYTHON = os.environ.get('TUM_PYTHON', '/opt/tum_venv/bin/python')
 TUM_DIR = os.environ.get('TUM_DIR', '/opt/tum_optimizer')
@@ -132,7 +134,7 @@ def path_traj(xy):
     k = max(1, int(round(0.4 / seg.mean())))
     a, b, c = np.roll(xy, k, axis=0), xy, np.roll(xy, -k, axis=0)
     ab, bc, ac = b - a, c - b, c - a
-    kappa = 2 * np.cross(ab, bc) / (np.linalg.norm(ab, axis=1) * np.linalg.norm(bc, axis=1)
+    kappa = 2 * cross2(ab, bc) / (np.linalg.norm(ab, axis=1) * np.linalg.norm(bc, axis=1)
                                     * np.linalg.norm(ac, axis=1))
     t = np.roll(xy, -1, axis=0) - np.roll(xy, 1, axis=0)
     psi = np.mod(np.arctan2(t[:, 1], t[:, 0]) - np.pi / 2 + np.pi, 2 * np.pi) - np.pi   # TUM: 0 = +y
