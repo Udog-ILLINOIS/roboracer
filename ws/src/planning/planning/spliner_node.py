@@ -9,6 +9,7 @@ All the planning lives in spliner.py, which imports no ROS and is unit tested.
 This file reads topics, calls plan() on a timer, and publishes.
 """
 
+import math
 import os
 
 import numpy as np
@@ -20,6 +21,7 @@ from visualization_msgs.msg import Marker
 
 from f1t_msgs.msg import ObstacleArray, OTWpntArray, Wpnt
 from planning.frenet import FrenetConverter
+from planning.frenet_guard import odom_problem
 from planning.spliner import SplinerParams, plan
 
 
@@ -64,6 +66,9 @@ class SplinerNode(Node):
 
         self.ego_s = None
         self.ego_d = 0.0
+        self.ego_stamp = None   # seconds: when the ego state was measured
+        self.max_ego_age = float(p('max_ego_age', 0.2))   # s; a stale ego state is not planned from
+        self.last_problem = None
         self.obstacles = []
         self.side = None
         self.last_switch = self.get_clock().now()
@@ -81,8 +86,14 @@ class SplinerNode(Node):
             f'{self.params.lookahead:.1f} m, publishing {out_topic} at {rate:.0f} Hz')
 
     def ego_cb(self, msg):
-        self.ego_s = float(msg.pose.pose.position.x)
-        self.ego_d = float(msg.pose.pose.position.y)
+        s = float(msg.pose.pose.position.x)
+        d = float(msg.pose.pose.position.y)
+        if not (math.isfinite(s) and math.isfinite(d)):
+            # a non-finite ego state is withheld: tick() waits for the next good one
+            self.ego_s = None
+            return
+        self.ego_s, self.ego_d = s, d
+        self.ego_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         expect = f'frenet/{self.reference}'
         if msg.header.frame_id and msg.header.frame_id != expect and not self.warned_frame:
             self.warned_frame = True
@@ -97,6 +108,15 @@ class SplinerNode(Node):
     def tick(self):
         if self.ego_s is None:
             return
+        now = self.get_clock().now().nanoseconds * 1e-9
+        problem = odom_problem(self.ego_stamp, now, self.max_ego_age)
+        if problem is not None:
+            # stop planning on a stale ego state (AGENTS.md): publish nothing this cycle
+            if problem != self.last_problem:
+                self.get_logger().warning(f'spliner withheld: ego state {problem}')
+                self.last_problem = problem
+            return
+        self.last_problem = None
 
         s, d, v, side, note = plan(self.ego_s, self.ego_d, self.obstacles,
                                    self.conv, self.params, self.side)
