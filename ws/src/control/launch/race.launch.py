@@ -24,8 +24,7 @@ by its fast_bridge started with use_sim_time:=true. Off by default: the real car
 import os
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, EmitEvent, IncludeLaunchDescription, LogInfo, OpaqueFunction
-from launch.events import Shutdown
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node, SetParameter
 from launch_ros.substitutions import FindPackageShare
@@ -39,12 +38,9 @@ from perception.tracks import track_dir
 def localizer_block(context):
     """The localizer block that localizer:= picks (perception/localizer_blocks.py).
 
-    An unknown name shuts the launch down with the list of choices, so no localizer starts.
+    An unknown name raises, so the launch exits non-zero with the list of choices (as controller:= does).
     """
-    try:
-        localizer = resolve_localizer(LaunchConfiguration('localizer').perform(context))
-    except ValueError as error:
-        return [LogInfo(msg=str(error)), EmitEvent(event=Shutdown(reason=str(error)))]
+    localizer = resolve_localizer(LaunchConfiguration('localizer').perform(context))
     return [IncludeLaunchDescription(
         PathJoinSubstitution([FindPackageShare('perception'), 'launch', localizer.launch_file]),
         launch_arguments=[(a, LaunchConfiguration(a)) for a in localizer.args])]
@@ -55,7 +51,7 @@ def controller_and_planner(context):
     try:
         resolve_localizer(LaunchConfiguration('localizer').perform(context))
     except ValueError:
-        return []   # localizer_block has shut the launch down: start nothing
+        return []   # localizer_block raises for this: start nothing else
     controller = resolve_controller(LaunchConfiguration('controller').perform(context))
     planner = resolve(**{a: LaunchConfiguration(a).perform(context) for a in ('planner', 'avoid', 'segments')})
     # the controller follows /local_path exactly when a planner node runs
