@@ -1,7 +1,7 @@
 """Race a mapped track: localization + pure pursuit on its raceline.
 
     ros2 launch control race.launch.py track:=<name> [speed_scale:=0.5] [max_speed:=0.0] [pose_topic:=/localized_pose]
-        [planner:=none|spliner|segments] [avoid:=false] [localizer:=cartographer|mcl] [adaptive_lookahead:=true]
+        [controller:=pure_pursuit] [planner:=none|spliner|segments] [avoid:=false] [localizer:=cartographer|mcl] [adaptive_lookahead:=true]
         [adaptive_lookahead_cut:=0.1] [adaptive_lookahead_min_time:=0.25] [max_lateral_accel:=9.5] [use_sim_time:=false]
 
 Needs tracks/<name>/map.pbstream (map.yaml for localizer:=mcl) and raceline.csv (ws/scripts/map_track.sh
@@ -9,6 +9,7 @@ Needs tracks/<name>/map.pbstream (map.yaml for localizer:=mcl) and raceline.csv 
 /localized_pose is published once the localizer has localized (Cartographer: localization_gate; mcl: the
 particle cloud has converged), so the car waits for that. localizer:=mcl is the particle filter
 (perception mcl.launch.py); the default is Cartographer pure localization.
+controller:= picks the controller block (control/controller_blocks.py); pure_pursuit is the only one so far.
 planner:= picks the planner block (control/planner_blocks.py): none (follow the raceline, the default),
 spliner (planning's obstacle_spliner_node: the raceline shifted around obstacles the map did not have) or
 segments (planning's segment_planner_node: minimum-time overtaking segments). With a planner other than none,
@@ -29,14 +30,9 @@ from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, Pyth
 from launch_ros.actions import Node, SetParameter
 from launch_ros.substitutions import FindPackageShare
 
+from control.controller_blocks import resolve as resolve_controller
 from control.planner_blocks import node_params, resolve
 from perception.tracks import track_dir
-
-PURSUIT_ARGS = [
-    'track', 'pose_topic', 'speed_scale', 'max_speed', 'avoid',
-    'adaptive_lookahead', 'adaptive_lookahead_cut', 'adaptive_lookahead_min_time',
-    'max_lateral_accel', 'use_sim_time']
-
 
 def include(package, launch_file, args, condition=None):
     return IncludeLaunchDescription(
@@ -45,13 +41,14 @@ def include(package, launch_file, args, condition=None):
 
 
 def controller_and_planner(context):
-    """pure_pursuit, and the planner block that planner:= (or the old avoid:=/segments:=) picks."""
+    """The controller block (controller:=) and the planner block that planner:= (or avoid:=/segments:=) picks."""
+    controller = resolve_controller(LaunchConfiguration('controller').perform(context))
     planner = resolve(**{a: LaunchConfiguration(a).perform(context) for a in ('planner', 'avoid', 'segments')})
-    # pure pursuit follows /local_path exactly when a planner node runs
+    # the controller follows /local_path exactly when a planner node runs
     follows_local_path = 'true' if planner.executable else 'false'
     pursuit = IncludeLaunchDescription(
-        PathJoinSubstitution([FindPackageShare('control'), 'launch', 'pure_pursuit.launch.py']),
-        launch_arguments=[(a, LaunchConfiguration(a)) for a in PURSUIT_ARGS if a != 'avoid']
+        PathJoinSubstitution([FindPackageShare('control'), 'launch', controller.launch_file]),
+        launch_arguments=[(a, LaunchConfiguration(a)) for a in controller.args if a != 'avoid']
         + [('avoid', follows_local_path)])
     if planner.executable is None:
         return [pursuit]
@@ -85,6 +82,8 @@ def generate_launch_description():
                               description="a localizer's PoseStamped in the map frame"),
         DeclareLaunchArgument('speed_scale', default_value='0.5', description='drive speed = raceline vx * speed_scale'),
         DeclareLaunchArgument('max_speed', default_value='0.0', description='cap on the drive speed [m/s], 0 = no cap'),
+        DeclareLaunchArgument('controller', default_value='pure_pursuit',
+                              description='the race controller (control/controller_blocks.py): pure_pursuit'),
         DeclareLaunchArgument('planner', default_value='',
                               description='none, spliner or segments (control/planner_blocks.py); empty = from avoid:= and segments:='),
         DeclareLaunchArgument('avoid', default_value='false',
