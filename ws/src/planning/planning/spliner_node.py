@@ -52,8 +52,8 @@ from planning.spliner import REGIONS, Spliner, SplinerParams, plan_inputs, trail
 
 class SplinerNode(Node):
 
-    def __init__(self):
-        super().__init__('spliner_node')
+    def __init__(self, **kwargs):
+        super().__init__('spliner_node', **kwargs)   # kwargs: Node's, e.g. parameter_overrides (tests)
         p = lambda n, v: self.declare_parameter(n, v).value
 
         tracks_dir = p('tracks_dir', os.environ.get('TRACKS_DIR',
