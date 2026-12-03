@@ -172,3 +172,41 @@ def test_from_raceline_matches_its_own_s_column():
     assert np.allclose(d, 0, atol=5e-3)
     assert np.allclose(conv.ds(conv.s, s), 0, atol=5e-3)
     assert conv.curvature_at(conv.s) == pytest.approx(conv.kappa, abs=1e-6)
+
+
+# ---- projection on sparse polylines, non-finite input (review of PR #30, items 2 and 3)
+
+SPARSE = np.array([(0.0, 0.0), (10.0, 0.0), (10.0, -5.0), (5.0, 1.0), (5.2, 20.0), (0.0, 20.0)])
+
+
+def test_sparse_polyline_projects_onto_the_near_segment():
+    """The nearest vertex to (5, 0.2) is (5, 1) on a far segment; the true foot is on (0,0)-(10,0) at s = 5."""
+    conv = FrenetConverter(SPARSE)
+    s, d = conv.to_frenet(5.0, 0.2)
+    assert s == pytest.approx(5.0, abs=1e-9)
+    assert d == pytest.approx(0.2, abs=1e-9)
+
+
+def test_projection_matches_brute_force_on_a_random_polyline():
+    rng = np.random.default_rng(1)
+    xy = np.cumsum(rng.normal(size=(40, 2)) * 3.0, axis=0)   # sparse, irregular, self-approaching
+    conv = FrenetConverter(xy)
+    q = rng.uniform(xy.min(axis=0) - 5, xy.max(axis=0) + 5, size=(200, 2))
+    s, d = conv.to_frenet(q[:, 0], q[:, 1])
+    # brute force over every segment of the closed reference
+    best = np.full(len(q), np.inf)
+    for i in range(conv.n):
+        a, b = conv.xy[i], conv.xy[(i + 1) % conv.n]
+        ab = b - a
+        t = np.clip(((q - a) @ ab) / (ab @ ab), 0.0, 1.0)
+        dist = np.linalg.norm(q - (a + t[:, None] * ab), axis=1)
+        best = np.minimum(best, dist)
+    np.testing.assert_allclose(np.abs(d), best, atol=1e-9)
+
+
+def test_non_finite_point_is_rejected_not_projected():
+    conv = FrenetConverter(SPARSE)
+    with pytest.raises(ValueError, match='non-finite'):
+        conv.to_frenet(float('nan'), 1.0)
+    with pytest.raises(ValueError, match='non-finite'):
+        conv.to_frenet(1.0, float('inf'))

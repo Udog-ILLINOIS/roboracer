@@ -14,15 +14,15 @@ The reference is treated as a closed loop: s wraps at `length`, and the segment 
 point back to the first is a real segment. Raceline CSVs from the TUM optimizer repeat the
 first point as the last row; `from_raceline` drops that duplicate.
 
-Nearest-point lookup is a KD-tree query followed by an exact projection onto the two segments
-either side of the hit, so the result is exact rather than snapped to the nearest sample.
+Projection tests every segment of the closed reference and keeps the nearest, so the result is exact
+even on a sparse polyline (nearest vertex and nearest segment can differ). Cost is O(n) per point.
 """
 
 import numpy as np
-from scipy.spatial import cKDTree
 
 # raceline.csv columns: s_m; x_m; y_m; psi_rad; kappa_radpm; vx_mps; ax_mps2
 _S, _X, _Y, _PSI, _KAPPA, _VX = 0, 1, 2, 3, 4, 5
+_PROJECT_CHUNK = 256   # points per block in to_frenet: bounds the (points x segments) work arrays
 
 
 def _shape(flat, shape):
@@ -71,7 +71,6 @@ class FrenetConverter:
         self.vx = None if vx is None else np.asarray(vx, dtype=float)[:self.n]
         self.d_left = None     # filled by load_bounds: max d still inside the track
         self.d_right = None    # filled by load_bounds: min d still inside the track (negative)
-        self._tree = cKDTree(xy)
 
     # ------------------------------------------------------------------ loading
 
@@ -102,33 +101,39 @@ class FrenetConverter:
         shape = np.broadcast_shapes(np.shape(x), np.shape(y))
         p = np.column_stack((np.broadcast_to(np.asarray(x, float), shape).ravel(),
                              np.broadcast_to(np.asarray(y, float), shape).ravel()))
+        if not np.all(np.isfinite(p)):
+            raise ValueError('to_frenet: non-finite (x, y); the caller must drop such a pose')
 
-        _, nearest = self._tree.query(p)
-        # the true foot of the perpendicular lies on the segment before or after the nearest
-        # sample, so test both and keep whichever is closer
-        cand = np.stack(((nearest - 1) % self.n, nearest % self.n), axis=1)
-
-        best_d2 = np.full(len(p), np.inf)
-        best_s = np.zeros(len(p))
-        best_d = np.zeros(len(p))
-
-        for k in range(cand.shape[1]):
-            i = cand[:, k]
-            a, seg, seg_len = self.xy[i], self.seg[i], self.seg_len[i]
-            rel = p - a
-            t = np.clip(np.einsum('ij,ij->i', rel, seg) / seg_len ** 2, 0.0, 1.0)
-            foot = a + t[:, None] * seg
-            d2 = np.einsum('ij,ij->i', p - foot, p - foot)
-
-            # signed offset: cross(segment, point - a) > 0 means the point is left of travel
-            cross = seg[:, 0] * rel[:, 1] - seg[:, 1] * rel[:, 0]
-
-            take = d2 < best_d2
-            best_d2[take] = d2[take]
-            best_s[take] = (self.s[i] + t * seg_len)[take]
-            best_d[take] = (np.sign(cross) * np.sqrt(d2))[take]
-
+        best_s = np.empty(len(p))
+        best_d = np.empty(len(p))
+        for lo in range(0, len(p), _PROJECT_CHUNK):
+            best_s[lo:lo + _PROJECT_CHUNK], best_d[lo:lo + _PROJECT_CHUNK] = \
+                self._project_all(p[lo:lo + _PROJECT_CHUNK])
         return _shape(best_s % self.length, shape), _shape(best_d, shape)
+
+    def _project_all(self, p):
+        """Exact projection of each point of p (M, 2) onto every segment of the closed reference.
+
+        Every segment is tested, not only the ones beside the nearest vertex: on a sparse polyline the
+        nearest vertex can be far from the foot of the perpendicular (a query at (5, 0.2) on
+        (0,0)-(10,0)-(10,-5)-(5,1)-(5.2,20)-(0,20) must return s = 5, not the far segment's s = 22.2).
+        Cost is O(M * n); to_frenet works in chunks to bound the memory.
+        """
+        rel = p[:, None, :] - self.xy[None, :, :]                    # (M, n, 2): point - segment start
+        seg = self.seg[None, :, :]                                   # (1, n, 2)
+        t = np.clip(np.einsum('mnk,mnk->mn', rel, np.broadcast_to(seg, rel.shape))
+                    / self.seg_len[None, :] ** 2, 0.0, 1.0)          # (M, n) position along each segment
+        diff = rel - t[:, :, None] * seg                             # point - foot
+        d2 = np.einsum('mnk,mnk->mn', diff, diff)
+        j = np.argmin(d2, axis=1)
+        rows = np.arange(len(p))
+        tj = t[rows, j]
+        relj = rel[rows, j]
+        segj = self.seg[j]
+        # signed offset: cross(segment, point - start) > 0 means the point is left of travel
+        cross = segj[:, 0] * relj[:, 1] - segj[:, 1] * relj[:, 0]
+        s = self.s[j] + tj * self.seg_len[j]
+        return s, np.sign(cross) * np.sqrt(d2[rows, j])
 
     # ------------------------------------------------------------------ inverse
 
