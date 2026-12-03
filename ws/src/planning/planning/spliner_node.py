@@ -21,14 +21,14 @@ from visualization_msgs.msg import Marker
 
 from f1t_msgs.msg import ObstacleArray, OTWpntArray, Wpnt
 from planning.frenet import FrenetConverter
-from planning.frenet_guard import odom_problem
+from planning.frenet_guard import ego_problem
 from planning.spliner import SplinerParams, plan
 
 
 class SplinerNode(Node):
 
-    def __init__(self):
-        super().__init__('spliner_node')
+    def __init__(self, **kwargs):
+        super().__init__('spliner_node', **kwargs)   # kwargs: Node's, e.g. parameter_overrides (tests)
         p = lambda n, v: self.declare_parameter(n, v).value
 
         tracks_dir = p('tracks_dir', os.environ.get('TRACKS_DIR',
@@ -66,7 +66,7 @@ class SplinerNode(Node):
 
         self.ego_s = None
         self.ego_d = 0.0
-        self.ego_stamp = None   # seconds: when the ego state was measured
+        self.ego = None         # (s, d, stamp in seconds) of the last ego message, checked in tick()
         self.max_ego_age = float(p('max_ego_age', 0.2))   # s; a stale ego state is not planned from
         self.last_problem = None
         self.obstacles = []
@@ -88,12 +88,7 @@ class SplinerNode(Node):
     def ego_cb(self, msg):
         s = float(msg.pose.pose.position.x)
         d = float(msg.pose.pose.position.y)
-        if not (math.isfinite(s) and math.isfinite(d)):
-            # a non-finite ego state is withheld: tick() waits for the next good one
-            self.ego_s = None
-            return
-        self.ego_s, self.ego_d = s, d
-        self.ego_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.ego = (s, d, msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
         expect = f'frenet/{self.reference}'
         if msg.header.frame_id and msg.header.frame_id != expect and not self.warned_frame:
             self.warned_frame = True
@@ -106,17 +101,17 @@ class SplinerNode(Node):
         self.obstacles = list(msg.obstacles)
 
     def tick(self):
-        if self.ego_s is None:
-            return
         now = self.get_clock().now().nanoseconds * 1e-9
-        problem = odom_problem(self.ego_stamp, now, self.max_ego_age)
+        s_in, d_in, stamp = self.ego if self.ego is not None else (float('nan'), float('nan'), None)
+        problem = ego_problem(s_in, d_in, stamp, now, self.max_ego_age)
         if problem is not None:
-            # stop planning on a stale ego state (AGENTS.md): publish nothing this cycle
+            # withhold: no planning from a non-finite or stale ego state (AGENTS.md: stop on stale)
             if problem != self.last_problem:
-                self.get_logger().warning(f'spliner withheld: ego state {problem}')
+                self.get_logger().warning(f'spliner withheld: {problem}')
                 self.last_problem = problem
             return
         self.last_problem = None
+        self.ego_s, self.ego_d = s_in, d_in
 
         s, d, v, side, note = plan(self.ego_s, self.ego_d, self.obstacles,
                                    self.conv, self.params, self.side)

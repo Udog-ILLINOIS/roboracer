@@ -29,3 +29,12 @@ def test_odom_missing_stale_or_non_finite_is_refused():
     assert 'old' in odom_problem(9.0, now=10.0, max_age=0.2)
     assert odom_problem(9.95, now=10.0, max_age=0.2) is None
     assert odom_problem(math.nan, now=10.0) == 'non-finite odometry stamp'
+
+
+def test_ego_state_guard():
+    from planning.frenet_guard import ego_problem
+    assert ego_problem(5.0, 0.1, stamp=100.0, now=100.05, max_age=0.2) is None
+    assert ego_problem(None, 0.0, stamp=None, now=100.0) == 'no ego state yet'
+    assert ego_problem(math.nan, 0.0, stamp=100.0, now=100.0) == 'non-finite ego state'
+    assert ego_problem(5.0, math.inf, stamp=100.0, now=100.0) == 'non-finite ego state'
+    assert 'old' in ego_problem(5.0, 0.1, stamp=99.0, now=100.0, max_age=0.2)

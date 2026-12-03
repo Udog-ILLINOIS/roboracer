@@ -1,0 +1,94 @@
+"""spliner_node's ego guard: a non-finite or stale ego state is withheld, and plan() is not called (review carry-over).
+
+rclpy tests: they run in the Docker env, not on the host.
+"""
+import numpy as np
+import pytest
+
+rclpy = pytest.importorskip('rclpy')
+from nav_msgs.msg import Odometry  # noqa: E402
+from rclpy.parameter import Parameter  # noqa: E402
+
+import planning.spliner_node as sn  # noqa: E402
+
+R, N = 4.0, 200
+
+
+@pytest.fixture(scope='module')
+def tracks(tmp_path_factory):
+    root = tmp_path_factory.mktemp('tracks')
+    d = root / 'ring'
+    d.mkdir()
+    th = np.linspace(0, 2 * np.pi, N, endpoint=False)
+    xy = np.column_stack((R * np.cos(th), R * np.sin(th)))
+    np.savetxt(d / 'centerline.csv', np.column_stack((xy, np.full(N, 1.0), np.full(N, 1.0))),
+               delimiter=',', header='x_m,y_m,w_tr_right_m,w_tr_left_m')
+    np.savetxt(d / 'raceline.csv',
+               np.column_stack((np.arange(N) * (2 * np.pi * R / N), xy[:, 0], xy[:, 1],
+                                th, np.full(N, 1 / R), np.full(N, 3.0), np.zeros(N))),  # TUM psi
+               delimiter=';', header='s_m; x_m; y_m; psi_rad; kappa_radpm; vx_mps; ax_mps2')
+    return root
+
+
+@pytest.fixture(scope='module')
+def ros():
+    rclpy.init()
+    yield
+    rclpy.shutdown()
+
+
+@pytest.fixture
+def node(ros, tracks, monkeypatch):
+    calls = []
+
+    def fake_plan(*args, **kwargs):
+        calls.append(args[:2])
+        return 0.0, 0.0, 0.0, None, 'test'
+
+    monkeypatch.setattr(sn, 'plan', fake_plan)
+    n = sn.SplinerNode(parameter_overrides=[Parameter('tracks_dir', value=str(tracks)),
+                                            Parameter('track_name', value='ring'),
+                                            Parameter('max_ego_age', value=0.2)])
+    n.plan_calls = calls
+    yield n
+    n.destroy_node()
+
+
+def ego_msg(node, s, d, age):
+    """An Odometry as frenet_state_node publishes it, stamped `age` seconds before the node's clock."""
+    now = node.get_clock().now().nanoseconds * 1e-9 - age
+    m = Odometry()
+    m.header.stamp.sec = int(now)
+    m.header.stamp.nanosec = int((now - int(now)) * 1e9)
+    m.pose.pose.position.x = s
+    m.pose.pose.position.y = d
+    return m
+
+
+def test_fresh_finite_ego_is_planned_from(node):
+    node.ego_cb(ego_msg(node, 1.0, 0.1, age=0.0))
+    node.tick()
+    assert len(node.plan_calls) == 1
+
+
+def test_non_finite_ego_is_withheld(node):
+    node.ego_cb(ego_msg(node, float('nan'), 0.0, age=0.0))
+    node.tick()
+    assert node.plan_calls == []
+    node.ego_cb(ego_msg(node, 1.0, float('inf'), age=0.0))
+    node.tick()
+    assert node.plan_calls == []
+
+
+def test_stale_ego_skips_the_cycle_and_recovers(node):
+    node.ego_cb(ego_msg(node, 1.0, 0.1, age=1.0))   # 1 s old, limit 0.2 s
+    node.tick()
+    assert node.plan_calls == []
+    node.ego_cb(ego_msg(node, 1.0, 0.1, age=0.0))   # a fresh one plans again
+    node.tick()
+    assert len(node.plan_calls) == 1
+
+
+def test_no_ego_state_yet_plans_nothing(node):
+    node.tick()
+    assert node.plan_calls == []

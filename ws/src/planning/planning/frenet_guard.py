@@ -43,3 +43,15 @@ def odom_problem(stamp, now, max_age=0.2):
     if age < -max_age:
         return f'odometry stamp is {-age:.2f} s ahead of the clock'
     return None
+
+
+def ego_problem(s, d, stamp, now, max_age=0.2):
+    """Why an ego Frenet state (s, d measured at stamp, seconds) must not be planned from at time now, or None.
+
+    stamp None means no ego state has arrived yet.
+    """
+    if stamp is None:
+        return 'no ego state yet'
+    if not (math.isfinite(s) and math.isfinite(d)):
+        return 'non-finite ego state'
+    return odom_problem(stamp, now, max_age)
