@@ -43,6 +43,7 @@ from nav_msgs.msg import Odometry
 from rclpy.node import Node
 
 from planning.frenet import FrenetConverter
+from planning.frenet_guard import odom_problem, pose_problem
 
 
 def yaw_from_quaternion(q):
@@ -67,6 +68,9 @@ class FrenetStateNode(Node):
         pose_topic = p('pose_topic', '/localized_pose')   # see POSE SOURCE
         odom_topic = p('odom_topic', '/odom')
         out_topic = p('out_topic', '/car_state/odom_frenet')
+        self.pose_frame = p('pose_frame', 'map')             # localized poses are in 'map'
+        self.max_pose_age = float(p('max_pose_age', 0.2))    # s; older poses are not used
+        self.max_odom_age = float(p('max_odom_age', 0.2))    # s; stale speed is not used
 
         if not track_name:
             raise RuntimeError('frenet_state_node needs the track_name parameter')
@@ -82,7 +86,8 @@ class FrenetStateNode(Node):
 
         self.frame = f'frenet/{reference}'
         self.speed = 0.0
-        self.have_odom = False
+        self.odom_stamp = None   # seconds, of the last odometry message
+        self.last_problem = None
 
         self.pub = self.create_publisher(Odometry, out_topic, 10)
         self.create_subscription(Odometry, odom_topic, self.odom_cb, 10)
@@ -92,20 +97,40 @@ class FrenetStateNode(Node):
             f'{self.conv!r} on {track_name}: d measured against the {reference}, '
             f'lap {self.conv.length:.2f} m, publishing {out_topic} as {self.frame}')
 
+    def now(self):
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def stamp_seconds(self, header):
+        return header.stamp.sec + header.stamp.nanosec * 1e-9
+
+    def refuse(self, problem):
+        # publish nothing for this cycle; say why, but not every cycle
+        if problem != self.last_problem:
+            self.get_logger().warning(f'frenet state withheld: {problem}')
+            self.last_problem = problem
+        return None
+
     def odom_cb(self, msg):
         # nav_msgs/Odometry twist is in the body frame by convention, and
         # wheel_odom fills linear.x with forward speed only.
-        self.speed = float(msg.twist.twist.linear.x)
-        self.have_odom = True
+        speed = float(msg.twist.twist.linear.x)
+        if not math.isfinite(speed):
+            return
+        self.speed = speed
+        self.odom_stamp = self.stamp_seconds(msg.header)
 
     def pose_cb(self, msg):
-        # Without odometry the speed is still 0, so the published velocity would be wrong.
-        # Hold the state back until the first odom message rather than publish a false stop.
-        if not self.have_odom:
-            return
         x = msg.pose.position.x
         y = msg.pose.position.y
         yaw = yaw_from_quaternion(msg.pose.orientation)
+        now = self.now()
+        # Without fresh odometry the speed is unknown, so the velocity would be wrong: publish nothing.
+        problem = (pose_problem(x, y, yaw, self.stamp_seconds(msg.header), msg.header.frame_id, now,
+                                self.pose_frame, self.max_pose_age)
+                   or odom_problem(self.odom_stamp, now, self.max_odom_age))
+        if problem is not None:
+            return self.refuse(problem)
+        self.last_problem = None
 
         s, d = self.conv.to_frenet(x, y)
         s, d = float(s), float(d)
