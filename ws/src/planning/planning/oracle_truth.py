@@ -67,6 +67,8 @@ class CtlPoller:
         self._lock = threading.Lock()
         self._latest = None        # (t_receipt, x, y, yaw) in the sim world frame
         self.errors = 0
+        self.polls = 0             # every poll, ok or not
+        self.last_error = ''
 
     def poll_once(self, t):
         """One round trip. Returns True if a new sample was stored."""
@@ -75,10 +77,12 @@ class CtlPoller:
             x, y, yaw = parse_cars_reply(line, self.car)
         except (OSError, ValueError) as err:
             with self._lock:
+                self.polls += 1
                 self.errors += 1
-            self._last_error = str(err)
+                self.last_error = f'{type(err).__name__}: {err}'
             return False
         with self._lock:
+            self.polls += 1
             self._latest = (float(t), x, y, yaw)
         return True
 

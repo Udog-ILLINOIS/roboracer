@@ -201,3 +201,20 @@ def test_a_bad_reply_is_not_stored_as_a_pose():
     assert poller.poll_once(5.0) is False
     assert poller.fresh(5.0, max_age=0.2) is None
     assert poller.errors == 1
+
+
+def test_the_poller_counts_polls_and_names_the_last_error():
+    """A silent port must be visible in the log, not look like an empty track."""
+    replies = [_sample_line(), TimeoutError('timed out')]
+
+    def fetch(*a):
+        r = replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    poller = CtlPoller('h', 1, car=2, fetch=fetch)
+    poller.poll_once(1.0)
+    poller.poll_once(1.1)
+    assert poller.polls == 2 and poller.errors == 1
+    assert 'TimeoutError' in poller.last_error and 'timed out' in poller.last_error

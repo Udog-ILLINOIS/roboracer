@@ -87,6 +87,8 @@ class OracleDetectorNode(Node):
         self.ego_s = None
         self.t0 = self.get_clock().now()
         self._last_ctl_t = None
+        self.ctl_stale_ticks = 0     # ticks published empty because the ctl pose was not fresh
+        self.ctl_fresh_ticks = 0
 
         self.pub = self.create_publisher(ObstacleArray, out_topic, 10)
         if self.truth_source == 'topic':
@@ -99,6 +101,8 @@ class OracleDetectorNode(Node):
             truth_desc = f'ctl {ctl_host}:{ctl_port} car {ctl_car}'
         self.create_subscription(Odometry, ego_topic, self.ego_cb, 10)
         self.create_timer(1.0 / rate, self.tick)
+        if self.truth_source == 'ctl':
+            self.create_timer(2.0, self._report_ctl)
 
         self.get_logger().warn(
             f'SIM ONLY: oracle detector on {track_name} publishes {truth_desc} (ground truth) '
@@ -108,6 +112,14 @@ class OracleDetectorNode(Node):
         while True:
             self.poller.poll_once(self.now())
             time.sleep(self._ctl_period)
+
+    def _report_ctl(self):
+        # Without this, a dead or slow control port looks like an empty track.
+        p = self.poller
+        self.get_logger().info(
+            f'ctl truth: polls {p.polls}, errors {p.errors}'
+            f'{" (last: " + p.last_error + ")" if p.errors else ""}; '
+            f'ticks fresh {self.ctl_fresh_ticks}, stale {self.ctl_stale_ticks}')
 
     def _truth_frenet(self, x, y, yaw):
         x, y, yaw = world_to_map(self.origin, x, y, yaw)
@@ -142,9 +154,12 @@ class OracleDetectorNode(Node):
         msg = ObstacleArray()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = f'frenet/{self.reference}'
-        if self.truth_source == 'ctl' and not self._ctl_update(self.now()):
-            self.pub.publish(msg)          # no fresh truth: publish nothing, not a stale car
-            return
+        if self.truth_source == 'ctl':
+            if not self._ctl_update(self.now()):
+                self.ctl_stale_ticks += 1  # no fresh truth: publish nothing, not a stale car
+                self.pub.publish(msg)
+                return
+            self.ctl_fresh_ticks += 1
         if self.ego_s is not None and self.motion.has_state:
             obs = observe(self.motion, self.now(), self.ego_s, self.lap, self.sensor, self.rng)
             if obs is not None:
