@@ -441,15 +441,16 @@ def test_a_commitment_is_not_kept_after_release(track, params, committed):
 
 # ------------------------------------------------------------------ trailing (cold start)
 
-from planning.spliner import (REGIONS, TRAIL_COLD, TRAIL_FORCED, PlanResult,  # noqa: E402
+from planning.spliner import (FOLLOWING, REGIONS, TRAIL_COLD, TRAIL_FORCED, PlanResult,  # noqa: E402
                               plan_inputs, trail, trailing_mode)
 
 AGE = 0.5
 
 
-def moving(s_center, d_center=0.0):
+def moving(s_center, d_center=0.0, vs=1.0):
     o = FakeObs(s_center, d_center)
     o.is_static = False
+    o.vs = vs                                       # along-track speed, m/s (the tracker's)
     return o
 
 
@@ -500,11 +501,13 @@ def test_a_stale_force_trailing_is_no_reason_to_trail():
     assert plan_inputs(10.0, AGE, 9.9, 9.9, True, 9.9, True, 9.0) == (REGIONS, None)
 
 
-def test_trailing_refuses_within_trail_gap_of_a_moving_obstacle(track, params):
-    opp = moving(2.5)                               # s_start 2.25, nose at 0.45: 1.8 m
+def test_trailing_follows_a_moving_obstacle_inside_the_gap_instead_of_stopping(track, params):
+    opp = moving(2.5, vs=1.0)                       # s_start 2.25, nose at 0.45: 1.8 m
     r = trail(PlanResult(CLEAR, 'clear'), 0.0, [opp], track, params, 2.0, TRAIL_COLD)
-    assert r.status == NO_ROOM and not r.collision_free and r.obstacle is opp
+    assert r.status == FOLLOWING and r.collision_free and r.obstacle is opp
     assert 'no collision prediction yet' in r.note
+    # cap = vs - gain * (trail_gap - gap) = 1.0 - 1.0 * (2.0 - 1.8)
+    assert r.speed_cap == pytest.approx(0.8)
 
 
 def test_trailing_drives_on_while_the_moving_obstacle_is_further(track, params):
@@ -518,16 +521,16 @@ def test_trailing_never_passes_a_moving_obstacle(track, params):
     for ego_s in np.arange(0.0, 9.5, 0.1):
         opp = moving(9.5)
         r = trail(sp.step(ego_s, 0.0, []), ego_s, [opp], track, params, 2.0, TRAIL_COLD)
-        assert r.status in (CLEAR, NO_ROOM)
+        assert r.status in (CLEAR, FOLLOWING)       # never an evasion round a moving one
         if track.ds(ego_s + params.car_front, opp.s_start) < 2.0:
-            assert r.status == NO_ROOM
+            assert r.status == FOLLOWING and r.speed_cap > 0.0
 
 
-def test_trailing_refuses_alongside_a_moving_obstacle(track, params):
-    """Rear axle past its near edge, tail not past its far edge: still in the way."""
+def test_trailing_follows_alongside_a_moving_obstacle(track, params):
+    """Rear axle past its near edge, tail not past its far edge: still in the way, so followed."""
     opp = moving(5.0)
     r = trail(PlanResult(CLEAR, 'clear'), 5.1, [opp], track, params, 2.0, TRAIL_FORCED)
-    assert r.status == NO_ROOM and 'forces trailing' in r.note
+    assert r.status == FOLLOWING and 'forces trailing' in r.note and r.speed_cap > 0.0
 
 
 def test_trailing_lets_go_once_the_moving_obstacle_is_behind(track, params):
@@ -783,3 +786,60 @@ def test_a_rejoin_with_something_on_it_refuses(track, params):
     blocker.is_static = False
     r = sp.step(6.0, 0.4 * side, [blocker])
     assert not r.collision_free
+
+
+# ------------------------------------------------------ speed-matched trailing (adaptive cruise)
+
+
+def test_a_slower_moving_opponent_ahead_never_commands_zero_speed(track, params):
+    """Inside the trail gap at any closeness, the cap stays at or above follow_min_speed."""
+    for gap in np.linspace(-0.5, 1.9, 25):       # strictly inside the 2.0 m trail gap
+        opp = moving(0.45 + gap + 0.25, vs=0.05)    # nose at 0.45; s_start = gap + nose
+        r = trail(PlanResult(CLEAR, 'clear'), 0.0, [opp], track, params, 2.0, TRAIL_COLD)
+        assert r.status == FOLLOWING and r.collision_free
+        assert r.speed_cap >= params.follow_creep_speed - 1e-9 > 0.0
+
+
+def test_a_decelerating_opponent_keeps_the_gap_and_the_car_never_stops(track, params):
+    """Closed loop: the car drives at the cap while following. The opponent slows from 1.5 m/s
+    to 0.4 m/s. The gap must stay clear of contact and settle toward the trail gap."""
+    dt, ego_s = 0.05, 0.0
+    opp_s, opp_v = 2.2, 1.5                       # s_start 1.95: gap 1.5 m, inside trail_gap 2.0
+    ego_v = opp_v                                 # matched already: a full-speed car would be a TTC stop
+    gaps, caps = [], []
+    for _ in range(int(30.0 / dt)):
+        opp = moving(opp_s, vs=opp_v)
+        r = trail(PlanResult(CLEAR, 'clear'), ego_s, [opp], track, params, 2.0, TRAIL_COLD,
+                  ego_v=ego_v)
+        assert r.status == FOLLOWING, r.note     # never a stop
+        caps.append(r.speed_cap)
+        gaps.append(float(track.ds(ego_s + params.car_front, opp.s_start)))
+        ego_v = min(5.0, r.speed_cap)            # the car drives at the cap
+        ego_s += ego_v * dt
+        opp_v = max(0.4, opp_v - 0.5 * dt)       # decelerates, then cruises at 0.4 m/s
+        opp_s += opp_v * dt
+        if gaps[-1] >= 2.0:                      # the gap is clear: the cap no longer binds
+            ego_v = 5.0
+    assert min(gaps) > 0.0                       # no contact
+    assert min(caps) >= 0.4 - 1e-9              # never faster than the opponent's 0.4 m/s floor
+    assert gaps[-1] == pytest.approx(2.0, abs=0.35)   # settles at the trail gap
+
+
+def test_a_closing_obstacle_inside_time_to_contact_stops(track, params):
+    """Closing at 4.5 m/s on an obstacle 0.5 m ahead: time to contact 0.1 s, under ttc_min."""
+    opp = moving(0.45 + 0.5 + 0.25, vs=0.5)
+    r = trail(PlanResult(CLEAR, 'clear'), 0.0, [opp], track, params, 2.0, TRAIL_COLD, ego_v=5.0)
+    assert r.status == NO_ROOM and 'time to contact' in r.note and not r.collision_free
+
+
+def test_no_time_to_contact_stop_without_the_ego_speed(track, params):
+    """ego_v None keeps the speed-matched follow (the check needs the speed it is given)."""
+    opp = moving(0.45 + 0.5 + 0.25, vs=0.5)
+    r = trail(PlanResult(CLEAR, 'clear'), 0.0, [opp], track, params, 2.0, TRAIL_COLD)
+    assert r.status == FOLLOWING
+
+
+def test_an_upstream_stop_is_never_turned_into_a_follow(track, params):
+    opp = moving(2.5, vs=1.0)
+    stop = PlanResult(NO_ROOM, 'trailing: no feasible side')
+    assert trail(stop, 0.0, [opp], track, params, 2.0, TRAIL_COLD) is stop

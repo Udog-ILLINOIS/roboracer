@@ -19,8 +19,9 @@ VALIDITY. The path is valid only when all of these hold:
     a status paired with its trajectory (same stamp) has arrived
     that pair arrived within max_plan_age
     the ego state arrived within max_ego_age
-    the status is one plan() knows, and is collision-free (CLEAR or EVADING)
-    the trajectory agrees with the status: empty for CLEAR, non-empty for EVADING
+    the status is one plan() knows, and is collision-free (CLEAR, EVADING or FOLLOWING)
+    the trajectory agrees with the status: empty for CLEAR and FOLLOWING, non-empty for EVADING
+    FOLLOWING also carries speed_cap (m/s): the car drives the raceline at most that fast
 
 Anything else is invalid and pure pursuit stops. NO_ROOM and TOO_CLOSE are the
 cases that matter most: their trajectory is empty, exactly like CLEAR's, and an
@@ -33,7 +34,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from planning.raceline import read_raceline
-from planning.spliner import CLEAR, COLLISION_FREE, EVADING, STATUSES
+from planning.spliner import CLEAR, COLLISION_FREE, EVADING, FOLLOWING, STATUSES
 
 # raceline.csv columns: s_m; x_m; y_m; ...
 _S, _X, _Y = 0, 1, 2
@@ -79,6 +80,7 @@ class Plan:
     s: np.ndarray
     d: np.ndarray
     received: float
+    speed_cap: float = 0.0         # m/s while FOLLOWING; 0 = none
 
 
 @dataclass
@@ -86,6 +88,7 @@ class Decision:
     valid: bool
     reason: str
     spliced: bool = False          # True: follow the evasion; False: the raceline
+    speed_cap: float = 0.0         # m/s while following a moving obstacle; 0 = none
 
 
 def decide(now, plan, ego_received, max_plan_age, max_ego_age):
@@ -106,10 +109,12 @@ def decide(now, plan, ego_received, max_plan_age, max_ego_age):
         return Decision(False, f'planner: {plan.status} ({plan.note})')
     if plan.status == EVADING and len(plan.s) == 0:
         return Decision(False, 'planner says evading but sent no trajectory')
-    if plan.status == CLEAR and len(plan.s) != 0:
-        return Decision(False, 'planner says clear but sent a trajectory')
+    if plan.status in (CLEAR, FOLLOWING) and len(plan.s) != 0:
+        return Decision(False, f'planner says {plan.status} but sent a trajectory')
     if plan.status == EVADING:
         return Decision(True, plan.note, spliced=True)
+    if plan.status == FOLLOWING:
+        return Decision(True, plan.note, speed_cap=float(plan.speed_cap))
     return Decision(True, 'clear')
 
 
@@ -126,15 +131,15 @@ class Pairer:
         self.trajectories[stamp] = (np.asarray(s, float), np.asarray(d, float))
         self._match(stamp, now)
 
-    def add_status(self, stamp, status, note, now):
-        self.statuses[stamp] = (status, note)
+    def add_status(self, stamp, status, note, now, speed_cap=0.0):
+        self.statuses[stamp] = (status, note, float(speed_cap))
         self._match(stamp, now)
 
     def _match(self, stamp, now):
         if stamp in self.trajectories and stamp in self.statuses:
             if self.latest is None or stamp > self.latest[0]:
-                (s, d), (status, note) = self.trajectories[stamp], self.statuses[stamp]
-                self.latest = (stamp, Plan(status, note, s, d, now))
+                (s, d), (status, note, cap) = self.trajectories[stamp], self.statuses[stamp]
+                self.latest = (stamp, Plan(status, note, s, d, now, cap))
         for book in (self.trajectories, self.statuses):
             for old in sorted(book)[:-self.keep]:
                 del book[old]

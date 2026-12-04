@@ -121,8 +121,9 @@ CLEAR = 'clear'          # nothing in the way: follow the raceline
 EVADING = 'evading'      # s, d, v is the way round
 NO_ROOM = 'no room'      # in the way, and neither side has room: do not drive on
 TOO_CLOSE = 'too close'  # in the way, and too close to spline round: do not drive on
-STATUSES = (CLEAR, EVADING, NO_ROOM, TOO_CLOSE)
-COLLISION_FREE = (CLEAR, EVADING)
+FOLLOWING = 'following'  # trailing a moving obstacle: raceline, speed capped to its speed
+STATUSES = (CLEAR, EVADING, FOLLOWING, NO_ROOM, TOO_CLOSE)
+COLLISION_FREE = (CLEAR, EVADING, FOLLOWING)
 
 
 @dataclass
@@ -145,6 +146,11 @@ class SplinerParams:
     speed_scale: float = 0.8         # fraction of raceline speed through the manoeuvre
     resolution: float = 0.10         # spacing of published waypoints, metres
     switch_hysteresis: float = 0.25  # the other side must be this much roomier to flip
+    follow_gain: float = 1.0         # 1/s: speed cap drop per metre the gap is inside trail_gap
+    follow_min_speed: float = 0.5    # m/s: the cap's floor is this, or the obstacle's speed if slower
+    follow_creep_speed: float = 0.2  # m/s: the lowest cap for a moving obstacle at ~0 m/s (never 0:
+                                     # 0 on the wire means "no cap")
+    ttc_min: float = 1.5             # s: closing on a moving obstacle faster than this to contact stops
     rejoin_threshold: float = 0.10   # m off the raceline after an evasion before rejoining
                                      # on a path (REJOIN); above steady tracking error
 
@@ -347,6 +353,7 @@ class PlanResult:
     committed: bool = False          # Spliner: continuing an evasion started earlier
     released: str = None             # Spliner: the release condition met this cycle, if any
     replanned: bool = False          # Spliner: the committed evasion was re-planned this cycle
+    speed_cap: float = 0.0           # m/s while FOLLOWING (matching a moving obstacle); 0 = none
 
     @property
     def collision_free(self):
@@ -438,11 +445,16 @@ def plan_inputs(now, max_age, ego_received, regions_received, trailing=False,
     return mode, None
 
 
-def trail(result, ego_s, perceived, conv, params, trail_gap, reason):
+def trail(result, ego_s, perceived, conv, params, trail_gap, reason, ego_v=None):
     """Trailing's verdict on result, a plan made on the static perceived obstacles only.
 
-    Returns result unchanged unless a moving obstacle is in the way: within trail_gap of
-    the nose (NO_ROOM, trailing), or on the way round a static obstacle (NO_ROOM).
+    A moving obstacle inside trail_gap of the nose is FOLLOWED, not stopped for: the car keeps
+    the raceline and its speed is capped to the obstacle's along-track speed, pulled down while
+    the gap is inside trail_gap (adaptive cruise). The cap never falls below follow_min_speed,
+    so a moving obstacle never commands a stop. The stop (NO_ROOM) is kept for the two cases
+    that need it: a static obstacle on the way round, and a time to contact under ttc_min
+    (ego_v, the car's along-track speed, needed for that check). An evasion already planned
+    into a moving obstacle is still NO_ROOM.
     """
     # Unlike obstacles_ahead, a moving obstacle counts until it is wholly behind the
     # car's tail: one alongside is still in the way.
@@ -457,8 +469,24 @@ def trail(result, ego_s, perceived, conv, params, trail_gap, reason):
     nearest = moving[0]
     gap = float(conv.ds(ego_s + params.car_front, nearest.s_start))
     if gap < trail_gap:
-        return PlanResult(NO_ROOM, f'trailing: {reason}; moving obstacle {gap:.1f} m ahead',
-                          obstacle=nearest)
+        if result.status in (NO_ROOM, TOO_CLOSE):
+            return result          # already a stop: never turn a stop into a follow
+        if result.status == EVADING:
+            return PlanResult(NO_ROOM, f'trailing: {reason}; moving obstacle {gap:.1f} m ahead',
+                              obstacle=nearest)
+        if ego_v is not None:
+            closing = float(ego_v) - float(nearest.vs)
+            if closing > 0.0 and gap / closing < params.ttc_min:
+                return PlanResult(NO_ROOM, f'trailing: {reason}; time to contact {gap / closing:.1f} s '
+                                           f'with a moving obstacle {gap:.1f} m ahead',
+                                  obstacle=nearest)
+        vs = float(nearest.vs)
+        cap = vs - params.follow_gain * (trail_gap - gap)
+        # Floor: match a slow opponent (never faster than it), and never zero
+        floor = min(params.follow_min_speed, max(vs, params.follow_creep_speed))
+        cap = max(cap, floor)
+        return PlanResult(FOLLOWING, f'trailing: {reason}; following a moving obstacle {gap:.1f} m '
+                                     f'ahead at {cap:.1f} m/s', obstacle=nearest, speed_cap=cap)
     if result.status == EVADING and not path_clear(result.s, result.d, moving, conv, params):
         return PlanResult(NO_ROOM, f'trailing: {reason}; a moving obstacle is on the way '
                                    f'{result.side}', obstacle=nearest)

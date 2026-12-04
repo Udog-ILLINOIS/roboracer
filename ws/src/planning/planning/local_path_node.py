@@ -29,7 +29,7 @@ from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry, Path
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Float64
 
 from f1t_msgs.msg import OTWpntArray, PlannerStatus
 from planning.frenet import FrenetConverter
@@ -72,6 +72,9 @@ class LocalPathNode(Node):
 
         self.path_pub = self.create_publisher(Path, self.path_topic, 10)
         self.valid_pub = self.create_publisher(Bool, valid_topic, 10)
+        # m/s cap on the raceline speed while following a moving obstacle; 0 = none. Pure pursuit
+        # drives at most this, and only while /local_path is valid.
+        self.speed_cap_pub = self.create_publisher(Float64, '/local_path/speed_cap', 10)
         self.create_subscription(OTWpntArray, otwpnts_topic, self.otwpnts_cb, 10)
         self.create_subscription(PlannerStatus, status_topic, self.status_cb, 10)
         self.create_subscription(Odometry, ego_topic, self.ego_cb, 10)
@@ -88,7 +91,8 @@ class LocalPathNode(Node):
                                    [w.d_m for w in msg.wpnts], self.now())
 
     def status_cb(self, msg):
-        self.pairer.add_status(stamp_key(msg.header.stamp), msg.status, msg.note, self.now())
+        self.pairer.add_status(stamp_key(msg.header.stamp), msg.status, msg.note, self.now(),
+                               speed_cap=msg.speed_cap)
 
     def ego_cb(self, msg):
         self.ego_received = self.now()
@@ -135,6 +139,7 @@ class LocalPathNode(Node):
         else:
             self.valid_pub.publish(Bool(data=False))
             self.path_pub.publish(path)
+        self.speed_cap_pub.publish(Float64(data=float(dec.speed_cap) if dec.valid else 0.0))
 
 
 def main(args=None):

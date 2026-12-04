@@ -5,7 +5,7 @@ import pytest
 from planning.frenet import FrenetConverter
 from planning.local_path import Pairer, Plan, decide, load_raceline_rows, splice
 from planning.raceline import write_raceline
-from planning.spliner import (CLEAR, EVADING, LEFT, NO_ROOM, TOO_CLOSE, Spliner,
+from planning.spliner import (CLEAR, EVADING, FOLLOWING, LEFT, NO_ROOM, TOO_CLOSE, Spliner,
                               SplinerParams, plan)
 
 R, N, W = 10.0, 600, 1.5
@@ -99,6 +99,30 @@ def test_splice_rejects_mismatched_arrays(track):
 def test_clear_is_valid_raceline():
     dec = decide(10.0, fresh(CLEAR), 10.0, MAX_PLAN, MAX_EGO)
     assert dec.valid and not dec.spliced
+
+
+def test_following_is_valid_on_the_raceline_with_its_speed_cap():
+    """FOLLOWING: raceline geometry (no splice) and a speed cap for pure pursuit."""
+    dec = decide(10.0, Plan(FOLLOWING, 'following', np.zeros(0), np.zeros(0), 10.0, 1.2),
+                 10.0, MAX_PLAN, MAX_EGO)
+    assert dec.valid and not dec.spliced and dec.speed_cap == pytest.approx(1.2)
+
+
+def test_following_with_a_trajectory_is_stopped():
+    dec = decide(10.0, fresh(FOLLOWING, s=[1.0], d=[0.0]), 10.0, MAX_PLAN, MAX_EGO)
+    assert not dec.valid
+
+
+def test_clear_and_evading_carry_no_speed_cap():
+    assert decide(10.0, fresh(CLEAR), 10.0, MAX_PLAN, MAX_EGO).speed_cap == 0.0
+    assert decide(10.0, fresh(FOLLOWING, s=[], d=[]), 10.0, MAX_PLAN, MAX_EGO).speed_cap == 0.0
+
+
+def test_the_pairer_carries_the_status_speed_cap():
+    pr = Pairer()
+    pr.add_status(1.0, FOLLOWING, 'following', 10.0, speed_cap=0.9)
+    pr.add_trajectory(1.0, [], [], 10.0)
+    assert pr.plan.status == FOLLOWING and pr.plan.speed_cap == pytest.approx(0.9)
 
 
 def test_evading_is_valid_spliced():

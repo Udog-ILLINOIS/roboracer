@@ -41,7 +41,8 @@ can make the turn it steers for, instead of pushing wider while the line keeps a
 avoid: steer on /local_path (planning's obstacle_spliner_node: the raceline's points shifted sideways
 around an obstacle, one per raceline point) instead of the raceline; speeds stay the raceline's. No
 path yet, a path older than max_path_age s, one of another length, or /local_path/valid false (no
-collision-free path) gets a stop command.
+collision-free path) gets a stop command. While /local_path/speed_cap is positive (following a moving
+obstacle), the speed is capped to it; 0 means no cap.
 
 Which line it drives: on start it logs the raceline's provenance (build_raceline's '# raceline:' header
 line: method, solver, fallbacks) and WARNs unless it is a clean TUM mintime line, also when the
@@ -61,12 +62,13 @@ from rclpy.signals import SignalHandlerOptions
 from ackermann_msgs.msg import AckermannDriveStamped
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Path
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Float64, String
 
 from perception.tracks import track_dir
 from planning.raceline import read_provenance
 
 from control.lookahead import curvature_cap, lookahead
+from control.speed_cap import capped_speed
 
 # raceline.csv columns: s_m; x_m; y_m; psi_rad; kappa_radpm; vx_mps; ax_mps2
 X, Y, VX = 1, 2, 5
@@ -127,6 +129,7 @@ class PurePursuit(Node):
                     if adaptive else np.full(len(self.xy), np.inf))
         self.closest = None
         self.path_xy, self.path_stamp, self.path_valid = None, 0.0, False
+        self.speed_cap = 0.0                              # m/s, /local_path/speed_cap; 0 = none
         self.last_pose = None      # s, clock time of the last pose that got a command
         self.get_logger().info(f'Loaded {path}: {len(self.waypoints)} points; lookahead '
                                f'{self.lookahead_time} s x speed, {self.lookahead_min}-{self.lookahead_distance} m'
@@ -140,6 +143,7 @@ class PurePursuit(Node):
         if self.avoid:
             self.create_subscription(Path, '/local_path', self.path_callback, 10)
             self.create_subscription(Bool, '/local_path/valid', self.valid_callback, 10)
+            self.create_subscription(Float64, '/local_path/speed_cap', self.speed_cap_callback, 10)
             self.get_logger().info('Avoiding obstacles: following /local_path')
         self.create_timer(0.05, self.watchdog)
 
@@ -183,6 +187,9 @@ class PurePursuit(Node):
 
     def valid_callback(self, msg: Bool):
         self.path_valid = msg.data
+
+    def speed_cap_callback(self, msg: Float64):
+        self.speed_cap = float(msg.data)     # m/s while following a moving obstacle; 0 = none
 
     def drive_speed(self, i):
         v = max(self.waypoints[i, VX] * self.speed_scale, 0.0)   # never reverse
@@ -284,6 +291,8 @@ class PurePursuit(Node):
         steering = np.arctan(self.wheelbase * 2 * target_y / target_dist ** 2)
 
         speed = self.drive_speed(target)
+        if self.avoid:
+            speed = capped_speed(speed, self.speed_cap)
         steering = float(np.clip(steering, -self.max_steering_angle, self.max_steering_angle))
         if self.max_lateral_accel > 0 and np.isfinite(steering):
             tan = abs(np.tan(steering))

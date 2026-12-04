@@ -247,11 +247,9 @@ def test_the_gated_states_are_the_ones_the_ports_compare_against():
 # ------------------------------------------------------------------ known bug, pinned
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'FrenetConverter.from_raceline takes raceline.csv psi_rad (TUM: yaw - pi/2) as the ROS '
-    'yaw, so on a build_raceline file heading_at, to_cartesian offsets and '
-    'velocity_to_frenet are a quarter turn off. Not fixed here: shared math, out of scope.'))
-def test_known_bug_frenet_converter_heading_on_a_build_raceline_file(tmp_path):
+def test_frenet_converter_heading_on_a_build_raceline_file_matches_the_path(tmp_path):
+    # Was a strict xfail while from_raceline took TUM psi as the ROS yaw. The heading decision
+    # (d890af9, applied here) fixed it, so the marker is gone and this is a regression check.
     traj = write_track(tmp_path, psi='tum')
     conv = FrenetConverter.from_track(str(tmp_path))
     err = wrap(conv.heading_at(traj[:-1, 0]) - yaw_of(traj[:-1, 1:3]))

@@ -26,7 +26,8 @@ plans on the tracked obstacles from trail_obs_topic instead, and never starts an
 evasion around a moving one (spliner.trail). The car can then start from
 standing: it trails the opponent, which lets the opponent GP learn, which lets
 collision_prediction publish. local_path_node is unchanged, and so is what
-stops the car: NO_ROOM and TOO_CLOSE still mean stop, and every mode needs
+stops the car: NO_ROOM and TOO_CLOSE still mean stop. A moving obstacle inside trail_gap is FOLLOWED
+(FOLLOWING: raceline, speed_cap matched to its speed, never zero), so the car does not stop for it. Every mode needs
 fresh inputs (spliner.plan_inputs; the ego state also by its own stamp, frenet_guard.ego_problem). An evasion committed on the regions is
 kept to its end if force_trailing flickers on mid-way; it is still released by
 the usual conditions against the regions.
@@ -103,6 +104,7 @@ class SplinerNode(Node):
 
         self.ego_s = None
         self.ego_d = 0.0
+        self.ego_v = None         # along-track speed from the odometry twist, m/s
         self.ego = None         # (s, d, stamp in seconds) of the last ego message; see ego_gate()
         self.max_ego_age = float(p('max_ego_age', 0.2))   # s; a stale-stamped ego state is not planned from
         self.ego_received = None
@@ -147,6 +149,7 @@ class SplinerNode(Node):
         self.ego_received = self.now()
         self.ego_s = float(msg.pose.pose.position.x)
         self.ego_d = float(msg.pose.pose.position.y)
+        self.ego_v = float(msg.twist.twist.linear.x)
         self.ego = (self.ego_s, self.ego_d, msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
         expect = f'frenet/{self.reference}'
         if msg.header.frame_id and msg.header.frame_id != expect and not self.warned_frame:
@@ -196,7 +199,8 @@ class SplinerNode(Node):
         else:
             statics = [o for o in self.perceived if o.is_static]
             result = trail(self.planner.step(self.ego_s, self.ego_d, statics), self.ego_s,
-                           self.perceived, self.conv, self.params, self.trail_gap, mode)
+                           self.perceived, self.conv, self.params, self.trail_gap, mode,
+                           ego_v=self.ego_v)
             self.committed_on_regions = False
         s, d, v, side, note = result.s, result.d, result.v, result.side, result.note
         if result.released:
@@ -216,7 +220,7 @@ class SplinerNode(Node):
 
         msg = OTWpntArray()
         msg.header.stamp = self.get_clock().now().to_msg()
-        status = PlannerStatus(status=result.status, note=note)
+        status = PlannerStatus(status=result.status, note=note, speed_cap=float(result.speed_cap))
         status.header.stamp = msg.header.stamp
         status.header.frame_id = self.map_frame
         msg.header.frame_id = self.map_frame
