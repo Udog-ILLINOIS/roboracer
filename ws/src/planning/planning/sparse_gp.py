@@ -121,6 +121,21 @@ class SparseGP:
         self._fitted = True
         return self
 
+    def info_variance(self, X):
+        """Eq 4 of arXiv 2503.06075: k(x,x) - k_xZ K_ZZ^{-1} k_Zx + sn2.
+
+        The information value of a point relative to the inducing points. It needs only Z and
+        the hyperparameters, not the data, so it is cheap to compare candidates against the
+        training set (Algorithm 1 uses it as its gate).
+        """
+        X = _as_2d(X, 'X')
+        Kmm = rbf(self.Z, self.Z, self.lengthscales, self.sf2)
+        Kmm[np.diag_indices_from(Kmm)] += JITTER * self.sf2 + 1e-12
+        Lm = np.linalg.cholesky(Kmm)
+        Kxm = rbf(X, self.Z, self.lengthscales, self.sf2)
+        V = solve_triangular(Lm, Kxm.T, lower=True)
+        return np.maximum(self.sf2 - np.sum(V * V, axis=0) + self.sn2, 0.0)
+
     def predict(self, Xs, noise=False):
         """Mean and variance at test inputs Xs (t, d). Variance is latent unless noise=True."""
         if not self._fitted:
