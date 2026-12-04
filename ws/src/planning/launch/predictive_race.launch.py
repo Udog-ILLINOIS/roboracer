@@ -34,12 +34,11 @@ fixed at GB_TRACK, update_waypoints teaches collision_prediction the ego's own p
 so after trailing it predicts no catch while pure pursuit drives the raceline speed
 (docs/forzaeth-quirks.md section 8). That needs a real state machine; this only avoids it.
 
-bound_margin defaults to 0.30, not spliner_node's 0.15. The spliner keeps the planned
-line (the car's centre) bound_margin inside the track edge, so 0.15, the car's half
-width, lets its side touch the wall. In AutoDRIVE on porto that is what happened: every
-evasion along the inner wall ended in a simulator collision and respawn
-(docs/reports/autodrive_predictive). 0.30 is the half width plus the 0.15 that was
-meant. avoid_graph keeps 0.15; changing what the parameter means is a separate decision.
+bound_margin is the BODY clearance from the track edge (the car's edge, not its centre).
+It defaults to 0.15 here, the value that stopped inner-wall collisions on porto in AutoDRIVE
+(docs/reports/autodrive_predictive). Before body clearances, the same setting was 0.30 on
+the centre line, which is 0.15 on the body; this keeps that behaviour. spliner_node's own
+default is the full tier's 0.10.
 
 The opponent exists only in software (fake_opponent_node), as the obstacle does in
 avoid_graph: a run shows whether the chain drives round a moving car the simulator does
@@ -110,9 +109,8 @@ def generate_launch_description():
                               description='spliner clearance, m (docs/reports/clearance_sweep)'),
         DeclareLaunchArgument('trail_gap', default_value='2.0',
                               description='m, nose to a moving obstacle before trailing stops'),
-        DeclareLaunchArgument('bound_margin', default_value='0.30',
-                              description='m, planned line (car centre) to the track edge; '
-                                          'see above'),
+        DeclareLaunchArgument('bound_margin', default_value='0.15',
+                              description='m, car body to the track edge (see above)'),
         DeclareLaunchArgument('speed_scale', default_value='0.5',
                               description='pure pursuit: drive speed = raceline vx * speed_scale'),
         DeclareLaunchArgument('max_speed', default_value='0.0',

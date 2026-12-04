@@ -88,7 +88,7 @@ class SplinerNode(Node):
             on_line_threshold=float(p('on_line_threshold', 1.0)),
             car_width=float(p('car_width', 0.30)),
             evasion_dist=float(p('evasion_dist', 0.35)),
-            bound_margin=float(p('bound_margin', 0.15)),
+            bound_margin=float(p('bound_margin', 0.10)),
             back_to_raceline_after=float(p('back_to_raceline_after', 2.0)),
             car_front=float(p('car_front', 0.45)),
             car_rear=float(p('car_rear', 0.10)),

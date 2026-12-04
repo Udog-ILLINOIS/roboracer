@@ -134,10 +134,14 @@ class SplinerParams:
     lookahead: float = 10.0          # only plan around obstacles within this many metres
     on_line_threshold: float = 1.0   # |d_center| beyond this and it is not in our way
     car_width: float = 0.30
-    evasion_dist: float = 0.35       # clearance between car edge and obstacle edge at the apex
-    bound_margin: float = 0.15       # never plan closer than this to the track edge
-    reduced_bound_margin: float = 0.05     # the squeeze tier, used only when full margins fail
-    reduced_evasion_dist: float = 0.25     # on both sides: neither side fits at full margins
+    # Clearances are BODY clearances: the gap between the car's edge (centre +- car_width/2)
+    # and the thing it must not touch. One definition, used by side choice, the apex, the
+    # clamp and the path check. Full tier: wall 0.10, obstacle 0.35. Reduced tier (squeeze,
+    # used only when neither side fits at full): wall 0.05, obstacle 0.20.
+    evasion_dist: float = 0.35       # body clearance from the obstacle's (inflated) edge
+    bound_margin: float = 0.10       # body clearance from the track edge
+    reduced_bound_margin: float = 0.05     # squeeze tier, wall
+    reduced_evasion_dist: float = 0.20     # squeeze tier, obstacle
     back_to_raceline_after: float = 2.0    # metres of rejoin after it, at least
     car_front: float = 0.45          # m, rear axle (base_link, ego s) to the nose
     car_rear: float = 0.10           # m, rear axle to the tail
@@ -227,24 +231,33 @@ def choose_side_tiered(obs, conv, params, current_side=None, force_side=None, ti
     return choice, FULL, params
 
 
+def side_limits(obs, conv, params):
+    """Centre-line limits for each side, from body clearances. The car's centre (d) must lie in:
+
+      LEFT:  [obs.d_left + car_width/2 + evasion_dist,  left_edge - car_width/2 - bound_margin]
+      RIGHT: [right_edge + car_width/2 + bound_margin,  obs.d_right - car_width/2 - evasion_dist]
+
+    Returns (left_lo, left_hi, right_lo, right_hi). A side has room when lo <= hi.
+    """
+    half = params.car_width / 2.0
+    left_edge, right_edge = conv.width_at(obs.s_center)
+    left_edge, right_edge = float(left_edge), float(right_edge)
+    return (obs.d_left + half + params.evasion_dist, left_edge - half - params.bound_margin,
+            right_edge + half + params.bound_margin, obs.d_right - half - params.evasion_dist)
+
+
 def choose_side(obs, conv, params, current_side=None, force_side=None):
     """Which way round. Returns a SideChoice; side is None when neither fits.
 
-    Space is measured against the real track bounds at the obstacle, not against
-    a fixed corridor, so the planner refuses to squeeze through a gap that only
-    exists on a wide part of the track. force_side (LEFT or RIGHT) considers only
-    that side (RE-PLAN ON THE COMMITTED SIDE).
+    Room is measured with side_limits: the centre-line range that keeps the body clear of
+    the wall and of the obstacle by the body clearances. force_side considers only that side
+    (RE-PLAN ON THE COMMITTED SIDE).
     """
-    d_left_track, d_right_track = conv.width_at(obs.s_center)
-    d_left_track = float(d_left_track) - params.bound_margin
-    d_right_track = float(d_right_track) + params.bound_margin
-
-    needed = params.car_width + params.evasion_dist
-    space_left = d_left_track - obs.d_left
-    space_right = obs.d_right - d_right_track
-
-    left_ok = space_left >= needed
-    right_ok = space_right >= needed
+    left_lo, left_hi, right_lo, right_hi = side_limits(obs, conv, params)
+    space_left = left_hi - left_lo          # >= 0 means the car fits on that side
+    space_right = right_hi - right_lo
+    left_ok = space_left >= 0.0
+    right_ok = space_right >= 0.0
     if force_side is not None:
         left_ok, right_ok = left_ok and force_side == LEFT, right_ok and force_side == RIGHT
         if not (left_ok or right_ok):
@@ -255,7 +268,6 @@ def choose_side(obs, conv, params, current_side=None, force_side=None):
         return SideChoice(None, 0.0, space_left, space_right, 'no feasible side')
 
     if left_ok and right_ok:
-        # Both work, so prefer the roomier one, but make switching cost something.
         if current_side == LEFT and space_right - space_left < params.switch_hysteresis:
             side = LEFT
         elif current_side == RIGHT and space_left - space_right < params.switch_hysteresis:
@@ -267,11 +279,8 @@ def choose_side(obs, conv, params, current_side=None, force_side=None):
         side = LEFT if left_ok else RIGHT
         reason = 'only side with room'
 
-    if side == LEFT:
-        d_apex = min(obs.d_left + params.car_width / 2.0 + params.evasion_dist, d_left_track)
-    else:
-        d_apex = max(obs.d_right - params.car_width / 2.0 - params.evasion_dist, d_right_track)
-
+    # The apex: the centre-line position that gives exactly the obstacle clearance.
+    d_apex = left_lo if side == LEFT else right_hi
     return SideChoice(side, float(d_apex), space_left, space_right, reason)
 
 
@@ -294,11 +303,16 @@ def arc(s, lap):
     return np.concatenate(([0.0], np.cumsum(np.diff(s) % lap)))
 
 
-def build_evasion(ego_s, ego_d, obs, side_choice, conv, params):
+def build_evasion(ego_s, ego_d, obs, side_choice, conv, params, late=False):
     """Sample the three-smoothstep path (see THE PATH). Returns (s, d, v) arrays, or None.
 
     None means too close: the apex cannot be reached before the nose meets the obstacle
     without a transition steeper than max_lateral_slope.
+
+    late=False: the ramp spreads over the whole approach (the wide-section path).
+    late=True: the car holds its line and ramps at the steepest allowed slope just before the
+    apex point. Used only when the early ramp fails the body check (a narrow stretch before
+    the obstacle), so the ramp starts after that stretch.
     """
     if side_choice.side is None:
         return None
@@ -310,22 +324,42 @@ def build_evasion(ego_s, ego_d, obs, side_choice, conv, params):
     u_leave = u_obs_end + params.car_rear + params.apex_margin      # held until here
     if u_reach <= 0.0 or u_reach < transition_length(apex - ego_d, params):
         return None
+    if late:
+        ramp = transition_length(apex - ego_d, params)              # steepest allowed
+        u0 = u_reach - ramp
+    else:
+        ramp, u0 = u_reach, 0.0
     u_end = u_leave + max(params.back_to_raceline_after, transition_length(apex, params))
 
     n = max(int(np.ceil(u_end / params.resolution)) + 1, 2)
     u = np.linspace(0.0, u_end, n)
-    d = np.where(u <= u_reach, ego_d + (apex - ego_d) * smoothstep(u / u_reach),
-                 np.where(u <= u_leave, apex,
-                          apex * (1.0 - smoothstep((u - u_leave) / (u_end - u_leave)))))
+    d = np.where(u <= u0, ego_d,
+                 np.where(u <= u_reach, ego_d + (apex - ego_d) * smoothstep((u - u0) / ramp),
+                          np.where(u <= u_leave, apex,
+                                   apex * (1.0 - smoothstep((u - u_leave) / (u_end - u_leave))))))
 
-    # Clamp to the track. choose_side already keeps the apex inside, so this only bites if
-    # the car starts outside the margin.
+    # No clamp here: a planned path that does not fit the track is refused by body_fits in
+    # the caller, not quietly pushed into the wall.
     s = np.mod(ego_s + u, conv.length)
-    hi, lo = conv.width_at(s)
-    d = np.clip(d, np.asarray(lo) + params.bound_margin, np.asarray(hi) - params.bound_margin)
-
     v = np.asarray(conv.speed_at(s), dtype=float) * params.speed_scale
     return s, d, v
+
+
+def body_fits(s, d, conv, params):
+    """True when the car's body, at every path point, keeps bound_margin from both track edges.
+
+    The planned centre-line d must lie within [edge + car_width/2 + bound_margin] on both
+    sides at each sample's s. A path that needs more than that is refused, never clamped.
+    """
+    if len(s) == 0:
+        return True
+    half = params.car_width / 2.0
+    left, right = conv.width_at(np.asarray(s, dtype=float))
+    left, right = np.asarray(left, dtype=float), np.asarray(right, dtype=float)
+    d = np.asarray(d, dtype=float)
+    eps = 1e-9
+    return bool(np.all(d >= right + half + params.bound_margin - eps)
+                and np.all(d <= left - half - params.bound_margin + eps))
 
 
 def build_rejoin(ego_s, ego_d, conv, params):
@@ -339,7 +373,9 @@ def build_rejoin(ego_s, ego_d, conv, params):
     d = ego_d * (1.0 - smoothstep(u / u_end))
     s = np.mod(ego_s + u, conv.length)
     hi, lo = conv.width_at(s)
-    d = np.clip(d, np.asarray(lo) + params.bound_margin, np.asarray(hi) - params.bound_margin)
+    half = params.car_width / 2.0
+    d = np.clip(d, np.asarray(lo) + half + params.bound_margin,
+                np.asarray(hi) - half - params.bound_margin)
     v = np.asarray(conv.speed_at(s), dtype=float) * params.speed_scale
     return s, d, v
 
@@ -395,6 +431,55 @@ class PlanResult:
         return self.status in COLLISION_FREE
 
 
+def _evade(obs, ego_s, ego_d, obstacles, conv, params, current_side=None, force_side=None,
+           start_tier=FULL):
+    """Try every way round, in order: full tier then reduced, preferred side then the other.
+
+    A side is refused (and the next one tried) when its apex is too close to reach, its path
+    does not keep the body clear of the track edges (body_fits), or another obstacle is on it.
+    Returns (PlanResult or None, reasons, too_close). force_side restricts to that side.
+    """
+    tiers = [(REDUCED, reduced_params(params))] if start_tier == REDUCED else \
+        [(FULL, params), (REDUCED, reduced_params(params))]
+    reasons, too_close = [], False
+    for tier, p in tiers:
+        choice = choose_side(obs, conv, p, current_side, force_side)
+        if choice.side is None:
+            reasons.append(choice.reason)
+            continue
+        candidates = [choice]
+        if force_side is None:
+            other = RIGHT if choice.side == LEFT else LEFT
+            left_lo, left_hi, right_lo, right_hi = side_limits(obs, conv, p)
+            if (left_hi - left_lo if other == LEFT else right_hi - right_lo) >= 0.0:
+                apex = left_lo if other == LEFT else right_hi
+                candidates.append(SideChoice(other, float(apex), choice.space_left,
+                                             choice.space_right, 'other side'))
+        for c in candidates:
+            built = build_evasion(ego_s, ego_d, obs, c, conv, p)
+            if built is None:
+                too_close = True
+                reasons.append(f'too close to reach the {c.side} apex')
+                continue
+            if not body_fits(built[0], built[1], conv, p):
+                # A narrow stretch before the obstacle: hold the line, ramp just before the apex.
+                late = build_evasion(ego_s, ego_d, obs, c, conv, p, late=True)
+                if late is not None and body_fits(late[0], late[1], conv, p):
+                    built = late
+                else:
+                    reasons.append(f'the body does not fit the {c.side} side of the track')
+                    continue
+            s, d, v = built
+            if not path_clear(s, d, obstacles, conv, p):
+                reasons.append(f'the way {c.side} is blocked by another obstacle')
+                continue
+            note = f'overtaking {c.side} ({c.reason}'
+            note += '; reduced margins)' if tier == REDUCED else ')'
+            return PlanResult(EVADING, note, side=c.side, obstacle=obs, s=s, d=d, v=v,
+                              tier=tier), reasons, too_close
+    return None, reasons, too_close
+
+
 def plan(ego_s, ego_d, obstacles, conv, params, current_side=None):
     """One planning cycle from the car's current state, with no memory. See STATUS.
 
@@ -406,22 +491,14 @@ def plan(ego_s, ego_d, obstacles, conv, params, current_side=None):
         return PlanResult(CLEAR, 'clear')
 
     obs = ahead[0]
-    choice, tier, p = choose_side_tiered(obs, conv, params, current_side)
-    if choice.side is None:
-        return PlanResult(NO_ROOM, f'trailing: {choice.reason} (full and reduced margins)',
-                          obstacle=obs)
-
-    built = build_evasion(ego_s, ego_d, obs, choice, conv, p)
-    if built is None:
+    result, reasons, too_close = _evade(obs, ego_s, ego_d, obstacles, conv, params,
+                                        current_side)
+    if result is not None:
+        return result
+    if too_close and not any(r.startswith('the ') or r.startswith('the way') for r in reasons):
         return PlanResult(TOO_CLOSE, 'too close to plan an evasion', obstacle=obs)
-
-    s, d, v = built
-    if not path_clear(s, d, obstacles, conv, p):
-        return PlanResult(NO_ROOM, f'trailing: the way {choice.side} is blocked by another '
-                                   f'obstacle', obstacle=obs)
-    note = f'overtaking {choice.side} ({choice.reason}'
-    note += '; reduced margins)' if tier == REDUCED else ')'
-    return PlanResult(EVADING, note, side=choice.side, obstacle=obs, s=s, d=d, v=v, tier=tier)
+    last = reasons[-1] if reasons else 'no feasible side'
+    return PlanResult(NO_ROOM, f'trailing: {last} (full and reduced margins)', obstacle=obs)
 
 
 REGIONS = 'regions'                               # plan on collision regions
@@ -646,23 +723,21 @@ class Spliner:
         return None
 
     def _replan(self, ego_s, ego_d, obstacles):
-        """RE-PLAN ON THE COMMITTED SIDE. Returns a PlanResult, or the release reason."""
+        """RE-PLAN ON THE COMMITTED SIDE, on the committed tier. A PlanResult, or the release reason."""
         c, obs = self.committed, self._current
-        choice, tier, p = choose_side_tiered(obs, self.conv, self.params, force_side=c.side,
-                                             tier=c.tier)
-        if choice.side is None:
+        result, reasons, too_close = _evade(obs, ego_s, ego_d, obstacles, self.conv, self.params,
+                                            force_side=c.side, start_tier=c.tier)
+        if result is None:
+            if too_close:
+                return 'too close'
+            if any(r.startswith('the way') for r in reasons):
+                return 'blocked'
             return 'no room on the committed side'
-        built = build_evasion(ego_s, ego_d, obs, choice, self.conv, p)
-        if built is None:
-            return 'too close'
-        s, d, v = built
-        if not path_clear(s, d, obstacles, self.conv, p):
-            return 'blocked'
-        note = f'overtaking {c.side} (re-planned: the region moved'
-        note += '; reduced margins)' if tier == REDUCED else ')'
-        self.committed = Commitment(s, d, v, c.side, obs, note, tier)
-        return PlanResult(EVADING, note, side=c.side, obstacle=obs, s=s, d=d, v=v,
-                          committed=True, replanned=True, tier=tier)
+        note = f'overtaking {c.side} (re-planned: the region moved' + \
+            ('; reduced margins)' if result.tier == REDUCED else ')')
+        self.committed = Commitment(result.s, result.d, result.v, c.side, obs, note, result.tier)
+        return PlanResult(EVADING, note, side=c.side, obstacle=obs, s=result.s, d=result.d,
+                          v=result.v, committed=True, replanned=True, tier=result.tier)
 
     def step(self, ego_s, ego_d, obstacles):
         released = None

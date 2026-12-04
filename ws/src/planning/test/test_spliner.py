@@ -266,7 +266,7 @@ def test_the_nearest_obstacle_is_the_one_planned_around(track, params):
 
 # ------------------------------------------------------------------ problem 1: the shape
 
-from planning.spliner import Spliner, path_clear  # noqa: E402
+from planning.spliner import Spliner, body_fits, path_clear  # noqa: E402
 
 
 def _apex_index(s, d, apex):
@@ -316,10 +316,14 @@ def test_the_apex_is_held_across_the_whole_footprint(track, params):
 
 
 def test_too_close_when_even_the_steepest_transition_does_not_fit(track, params):
-    obs = FakeObs(1.2, d_center=-0.5)      # reach by 1.2 - 0.25 - 0.45 - 0.15 = 0.35 m
+    obs = FakeObs(1.2, d_center=-0.5)      # full tier: reach by 1.2 - 0.25 - 0.45 - 0.15 = 0.35 m
     choice = choose_side(obs, track, params)
     assert build_evasion(0.0, 0.0, obs, choice, track, params) is None
-    assert plan(0.0, 0.0, [obs], track, params).status == TOO_CLOSE
+    # The reduced tier can reach it (smaller apex offset), so this is an evasion there, not a stop.
+    r = plan(0.0, 0.0, [obs], track, params)
+    assert r.status == EVADING and r.tier == REDUCED
+    # Nearer still: neither tier can reach, so it is too close.
+    assert plan(0.0, 0.0, [FakeObs(0.6, d_center=-0.5)], track, params).status == TOO_CLOSE
 
 
 def test_plan_refuses_a_way_round_that_another_obstacle_blocks(track, params):
@@ -328,7 +332,9 @@ def test_plan_refuses_a_way_round_that_another_obstacle_blocks(track, params):
     s, d, v = build_evasion(0.0, 0.0, first, choose_side(first, track, params), track, params)
     second = FakeObs(6.8, d_center=float(d[np.argmin(np.abs(s - 6.8))]), width=0.3)
     assert not path_clear(s, d, [first, second], track, params)
-    r = plan(0.0, 0.0, [first, second], track, params)
+    # A second obstacle that blocks the way round on either side (wide enough for both paths)
+    wall = FakeObs(6.8, d_center=0.0, width=2.5)
+    r = plan(0.0, 0.0, [first, wall], track, params)
     assert r.status == NO_ROOM and not r.collision_free
 
 
@@ -638,8 +644,13 @@ def test_a_region_that_slid_clear_of_its_old_span_is_still_the_committed_one(tra
     beside = region.s_start - 0.3
     assert sp._is_committed_one(slid)
     r = sp.step(beside, _d_on(sp, beside), [slid])
-    # The squeeze tier may find a side, but the apex is then too close to build: still a stop.
-    assert r.released in ('no room on the committed side', 'too close') and not r.collision_free
+    # Either released (no room / too close on the committed side), or re-planned on the reduced
+    # tier with a body-clear path: the squeeze may find room the full tier did not.
+    if r.status == EVADING:
+        assert r.tier == REDUCED and r.replanned
+        assert body_fits(r.s, r.d, track, params)
+    else:
+        assert r.released in ('no room on the committed side', 'too close') and not r.collision_free
 
 
 def test_an_obstacle_with_another_id_is_not_the_committed_one(track, params, committed):
@@ -849,7 +860,7 @@ def test_an_upstream_stop_is_never_turned_into_a_follow(track, params):
 # ------------------------------------------------------------ margin tiers (porto, static car)
 
 import os as _os  # noqa: E402
-from planning.spliner import FULL, REDUCED, choose_side_tiered, reduced_params  # noqa: E402
+from planning.spliner import FULL, REDUCED, choose_side_tiered, reduced_params, side_limits  # noqa: E402
 
 _PORTO = _os.path.join(_os.path.dirname(__file__), 'fixtures', 'porto_odom_trial')
 
@@ -907,3 +918,81 @@ def test_a_committed_squeeze_is_replanned_on_the_reduced_tier(porto):
     assert sp.step(19.3, 0.0, [car]).tier == REDUCED
     assert sp.committed is not None and sp.committed.tier == REDUCED
 
+
+
+# ------------------------------------------------- body clearance (porto; one definition)
+
+def _edge_clearances(r, conv, car, params):
+    """Body clearance along an evasion: (min wall, min obstacle) on the squeezed side."""
+    half = params.car_width / 2.0
+    left, right = conv.width_at(np.asarray(r.s, dtype=float))
+    wall = np.minimum((np.asarray(r.d) - half) - np.asarray(right, dtype=float),
+                      np.asarray(left, dtype=float) - (np.asarray(r.d) + half))
+    near = (np.asarray(r.s) > car.s_start - 0.5) & (np.asarray(r.s) < car.s_end + 0.5)
+    obs = np.where(near, (car.d_right - (np.asarray(r.d) + half)) if r.side == RIGHT
+                   else ((np.asarray(r.d) - half) - car.d_left), np.inf)
+    return float(wall.min()), float(obs.min())
+
+
+def test_porto_full_tier_is_short_on_the_right_by_the_body_arithmetic(porto):
+    """Full: wall 0.10, obstacle 0.35 body clearance. Right side needs 0.70 m, has 0.657."""
+    car = FakeObs(23.3, d_center=0.0, length=0.5, width=0.4)
+    lo_l, hi_l, lo_r, hi_r = side_limits(car, porto, SplinerParams())
+    assert hi_r - lo_r == pytest.approx(-0.043, abs=1e-3)       # short by 4.3 cm
+    assert hi_l - lo_l < 0.0
+
+
+def test_porto_reduced_tier_passes_with_body_clearance_on_both_sides(porto):
+    """The oracle geometry (s 23.3, obstacle +-0.20): right side via the reduced tier, with
+    at least 5 cm of real body clearance to the wall and to the obstacle, on the planned path."""
+    car = FakeObs(23.3, d_center=0.0, length=0.5, width=0.4)
+    p = SplinerParams()
+    r = plan(19.3, 0.0, [car], porto, p)
+    assert r.status == EVADING and r.side == RIGHT and r.tier == REDUCED
+    tp = reduced_params(p)                       # the tier the path was planned on
+    assert body_fits(r.s, r.d, porto, tp)
+    wall, obs = _edge_clearances(r, porto, car, tp)
+    assert wall >= 0.05 and obs >= 0.05, (wall, obs)
+
+
+def test_the_s14_to_18_ramp_never_crosses_the_edge(porto):
+    """Nearer to the obstacle, the early ramp crosses the narrow stretch (right edge -0.28 at
+    s 16). Either the planner refuses that ramp and holds the line, or the path it plans stays
+    clear of the edge. It must never plan a path that crosses it."""
+    car = FakeObs(23.3, d_center=0.0, length=0.5, width=0.4)
+    p = SplinerParams()
+    for ego in np.arange(13.0, 18.01, 0.5):
+        r = plan(float(ego), 0.0, [car], porto, p)
+        if r.status == EVADING:
+            tp = reduced_params(p) if r.tier == REDUCED else p
+            assert body_fits(r.s, r.d, porto, tp), f'ego {ego}: path crosses the body clearance'
+            wall, _ = _edge_clearances(r, porto, car, tp)
+            assert wall >= 0.0
+
+
+def test_a_blocked_section_still_stops_with_body_clearances(porto):
+    blocker = FakeObs(23.3, d_center=0.0, length=0.5, width=1.7)     # 0.85 m each side
+    r = plan(19.3, 0.0, [blocker], porto, SplinerParams())
+    assert r.status == NO_ROOM and not r.collision_free
+    assert 'full and reduced margins' in r.note
+
+
+def test_body_fits_refuses_a_path_into_the_edge(porto):
+    """A centre-line at the edge is a body crossing: refused, not clamped."""
+    s = np.array([16.0, 17.0])
+    left, right = porto.width_at(s)
+    d = np.asarray(right, float) + 0.0      # centre on the right edge itself
+    assert not body_fits(s, d, porto, SplinerParams())
+
+
+def test_the_evasion_path_is_not_clamped_into_the_track(porto):
+    """build_evasion no longer pushes the path inside the margin: a path that needs it is refused."""
+    car = FakeObs(23.3, d_center=0.0, length=0.5, width=0.4)
+    p = SplinerParams()
+    choice = choose_side(car, porto, p)
+    if choice.side is None:
+        choice = choose_side(car, porto, reduced_params(p))
+    built = build_evasion(19.3, 0.0, car, choice, porto, reduced_params(p))
+    assert built is not None
+    s, d, _ = built
+    assert body_fits(s, d, porto, reduced_params(p))          # fits by its own check, not a clamp
