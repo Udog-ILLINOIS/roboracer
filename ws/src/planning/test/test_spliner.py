@@ -851,6 +851,41 @@ def test_no_time_to_contact_stop_without_the_ego_speed(track, params):
     assert r.status == FOLLOWING
 
 
+# A geometry where plan() says TOO_CLOSE on the test circle (both static and moving): the
+# obstacle's near edge sits just ahead of the nose, and no apex is reachable.
+TOO_CLOSE_CENTRE, TOO_CLOSE_D = 0.8, -0.5
+
+
+def test_too_close_behind_a_moving_obstacle_is_followed_not_stopped(track, params):
+    """The Manager's rule (c92889f chain run, 473.9-474.6 s): a moving car ahead with no
+    reachable apex is FOLLOWING at a non-zero cap, never a stop."""
+    assert plan(0.0, 0.0, [FakeObs(TOO_CLOSE_CENTRE, d_center=TOO_CLOSE_D)], track,
+                params).status == TOO_CLOSE
+    opp = moving(TOO_CLOSE_CENTRE, d_center=TOO_CLOSE_D, vs=1.0)
+    upstream = plan(0.0, 0.0, [opp], track, params)
+    assert upstream.status == TOO_CLOSE and upstream.obstacle is opp
+    r = trail(upstream, 0.0, [opp], track, params, 2.0, TRAIL_COLD)
+    assert r.status == FOLLOWING and r.collision_free
+    assert r.speed_cap >= params.follow_creep_speed > 0.0
+    assert 'too close' not in r.note
+
+
+def test_a_static_obstacle_that_is_too_close_still_stops(track, params):
+    static = FakeObs(TOO_CLOSE_CENTRE, d_center=TOO_CLOSE_D)
+    up = plan(0.0, 0.0, [static], track, params)
+    assert up.status == TOO_CLOSE
+    r = trail(up, 0.0, [static], track, params, 2.0, TRAIL_COLD)
+    assert r.status == TOO_CLOSE and not r.collision_free
+
+
+def test_too_close_behind_a_moving_obstacle_still_stops_on_time_to_contact(track, params):
+    opp = moving(TOO_CLOSE_CENTRE, d_center=TOO_CLOSE_D, vs=0.5)
+    up = plan(0.0, 0.0, [opp], track, params)
+    assert up.status == TOO_CLOSE
+    r = trail(up, 0.0, [opp], track, params, 2.0, TRAIL_COLD, ego_v=5.0)
+    assert r.status == NO_ROOM and 'time to contact' in r.note and not r.collision_free
+
+
 def test_an_upstream_stop_is_never_turned_into_a_follow(track, params):
     opp = moving(2.5, vs=1.0)
     stop = PlanResult(NO_ROOM, 'trailing: no feasible side')

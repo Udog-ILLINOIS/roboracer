@@ -137,10 +137,12 @@ class SplinerParams:
     # Clearances are BODY clearances: the gap between the car's edge (centre +- car_width/2)
     # and the thing it must not touch. One definition, used by side choice, the apex, the
     # clamp and the path check. Full tier: wall 0.10, obstacle 0.35. Reduced tier (squeeze,
-    # used only when neither side fits at full): wall 0.05, obstacle 0.20.
+    # used only when neither side fits at full): wall 0.10, obstacle 0.20. The reduced wall
+    # was 0.05, but the car tracked ~3.5 cm off its planned line at porto s 15.2 (run
+    # c92889f chain: body 1.5 cm from the wall), so 0.05 was inside the tracking error.
     evasion_dist: float = 0.35       # body clearance from the obstacle's (inflated) edge
     bound_margin: float = 0.10       # body clearance from the track edge
-    reduced_bound_margin: float = 0.05     # squeeze tier, wall
+    reduced_bound_margin: float = 0.10     # squeeze tier, wall (was 0.05; see the tier note above)
     reduced_evasion_dist: float = 0.20     # squeeze tier, obstacle
     back_to_raceline_after: float = 2.0    # metres of rejoin after it, at least
     car_front: float = 0.45          # m, rear axle (base_link, ego s) to the nose
@@ -581,8 +583,14 @@ def trail(result, ego_s, perceived, conv, params, trail_gap, reason, ego_v=None)
         return result
     nearest = moving[0]
     gap = float(conv.ds(ego_s + params.car_front, nearest.s_start))
-    if gap < trail_gap:
-        if result.status in (NO_ROOM, TOO_CLOSE):
+    # TOO_CLOSE behind a MOVING obstacle is a follow, not a stop: the apex is out of reach only
+    # because the car is behind a car that is itself moving, so the car keeps the gap and the
+    # evasion is retried each cycle. A static obstacle, or a time to contact under ttc_min
+    # (checked below), is still a stop.
+    too_close_moving = (result.status == TOO_CLOSE and result.obstacle is not None
+                        and not result.obstacle.is_static)
+    if gap < trail_gap or too_close_moving:
+        if result.status == NO_ROOM or (result.status == TOO_CLOSE and not too_close_moving):
             return result          # already a stop: never turn a stop into a follow
         if result.status == EVADING:
             return PlanResult(NO_ROOM, f'trailing: {reason}; moving obstacle {gap:.1f} m ahead',
@@ -594,7 +602,7 @@ def trail(result, ego_s, perceived, conv, params, trail_gap, reason, ego_v=None)
                                            f'with a moving obstacle {gap:.1f} m ahead',
                                   obstacle=nearest)
         vs = float(nearest.vs)
-        cap = vs - params.follow_gain * (trail_gap - gap)
+        cap = vs - params.follow_gain * max(0.0, trail_gap - gap)
         # Floor: match a slow opponent (never faster than it), and never zero
         floor = min(params.follow_min_speed, max(vs, params.follow_creep_speed))
         cap = max(cap, floor)
