@@ -638,7 +638,8 @@ def test_a_region_that_slid_clear_of_its_old_span_is_still_the_committed_one(tra
     beside = region.s_start - 0.3
     assert sp._is_committed_one(slid)
     r = sp.step(beside, _d_on(sp, beside), [slid])
-    assert r.released == 'no room on the committed side' and not r.collision_free
+    # The squeeze tier may find a side, but the apex is then too close to build: still a stop.
+    assert r.released in ('no room on the committed side', 'too close') and not r.collision_free
 
 
 def test_an_obstacle_with_another_id_is_not_the_committed_one(track, params, committed):
@@ -843,3 +844,66 @@ def test_an_upstream_stop_is_never_turned_into_a_follow(track, params):
     opp = moving(2.5, vs=1.0)
     stop = PlanResult(NO_ROOM, 'trailing: no feasible side')
     assert trail(stop, 0.0, [opp], track, params, 2.0, TRAIL_COLD) is stop
+
+
+# ------------------------------------------------------------ margin tiers (porto, static car)
+
+import os as _os  # noqa: E402
+from planning.spliner import FULL, REDUCED, choose_side_tiered, reduced_params  # noqa: E402
+
+_PORTO = _os.path.join(_os.path.dirname(__file__), 'fixtures', 'porto_odom_trial')
+
+
+@pytest.fixture(scope='module')
+def porto():
+    return FrenetConverter.from_track(_PORTO)
+
+
+def test_the_porto_static_car_passes_on_the_right_via_the_reduced_tier(porto):
+    """The oracle run's stop: a static car on the line, 4 m ahead, 1.2 m road at s 23.3, the
+    oracle's 0.40 m footprint (+-0.20). Full margins: no side. Reduced: right, with room."""
+    car = FakeObs(23.3, d_center=0.0, length=0.5, width=0.4)
+    p = SplinerParams()
+    full = choose_side(car, porto, p)
+    assert full.side is None and full.reason == 'no feasible side'
+    r = plan(19.3, 0.0, [car], porto, p)
+    assert r.status == EVADING and r.side == RIGHT and r.tier == REDUCED
+    assert 'reduced margins' in r.note
+    assert r.collision_free
+
+
+def test_the_reduced_tier_is_only_the_squeeze_not_the_default(porto):
+    car = FakeObs(23.3, d_center=0.0, length=0.5, width=0.4)
+    p = SplinerParams()
+    choice, tier, used = choose_side_tiered(car, porto, p)
+    assert tier == REDUCED and used == reduced_params(p)
+    assert used.bound_margin == p.reduced_bound_margin
+    assert used.evasion_dist == p.reduced_evasion_dist
+
+
+def test_a_wide_section_still_uses_full_margins(track, params):
+    """Enough room at full margins: the first choice holds, no squeeze, no tier note."""
+    cone = FakeObs(6.0, d_center=-0.5)
+    sp = Spliner(track, params)
+    r = trail(sp.step(0.0, 0.0, [cone]), 0.0, [cone], track, params, 2.0, TRAIL_COLD)
+    assert r.status == EVADING and r.tier == FULL
+    assert 'reduced margins' not in r.note
+
+
+def test_a_truly_blocked_section_still_stops(porto):
+    """Free width under car + reduced margins on both sides: stop, and say both tiers failed."""
+    blocker = FakeObs(23.3, d_center=0.0, length=0.5, width=1.7)   # 0.85 m each side
+    p = SplinerParams()
+    r = plan(19.3, 0.0, [blocker], porto, p)
+    assert r.status == NO_ROOM and not r.collision_free
+    assert 'full and reduced margins' in r.note
+
+
+def test_a_committed_squeeze_is_replanned_on_the_reduced_tier(porto):
+    """A squeeze started on the reduced tier keeps it on re-plan (no drop back to full)."""
+    car = FakeObs(23.3, d_center=0.0, length=0.5, width=0.4)
+    p = SplinerParams()
+    sp = Spliner(porto, p)
+    assert sp.step(19.3, 0.0, [car]).tier == REDUCED
+    assert sp.committed is not None and sp.committed.tier == REDUCED
+

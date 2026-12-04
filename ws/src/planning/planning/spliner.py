@@ -111,6 +111,7 @@ raceline" would drive into an obstacle the planner had refused. Branch on
 status, never on len(s). collision_free is True only for CLEAR and EVADING.
 """
 
+import dataclasses
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -135,6 +136,8 @@ class SplinerParams:
     car_width: float = 0.30
     evasion_dist: float = 0.35       # clearance between car edge and obstacle edge at the apex
     bound_margin: float = 0.15       # never plan closer than this to the track edge
+    reduced_bound_margin: float = 0.05     # the squeeze tier, used only when full margins fail
+    reduced_evasion_dist: float = 0.25     # on both sides: neither side fits at full margins
     back_to_raceline_after: float = 2.0    # metres of rejoin after it, at least
     car_front: float = 0.45          # m, rear axle (base_link, ego s) to the nose
     car_rear: float = 0.10           # m, rear axle to the tail
@@ -192,6 +195,36 @@ def obstacles_ahead(obstacles, ego_s, conv, params):
         out.append((gap, o))
     out.sort(key=lambda p: p[0])
     return [o for _, o in out]
+
+
+FULL = 'full'
+REDUCED = 'reduced'
+
+
+def reduced_params(params):
+    """The squeeze tier: the same parameters with the reduced margins."""
+    return dataclasses.replace(params, bound_margin=params.reduced_bound_margin,
+                               evasion_dist=params.reduced_evasion_dist)
+
+
+def choose_side_tiered(obs, conv, params, current_side=None, force_side=None, tier=None):
+    """choose_side with the margin tiers. Returns (choice, tier_used, params_used).
+
+    Full margins are the first choice. The reduced tier is tried only when neither side fits
+    at full margins, so the squeeze happens only where the car would otherwise stop on track.
+    tier=REDUCED starts from the reduced tier (a committed evasion already on it).
+    """
+    if tier == REDUCED:
+        p = reduced_params(params)
+        return choose_side(obs, conv, p, current_side, force_side), REDUCED, p
+    choice = choose_side(obs, conv, params, current_side, force_side)
+    if choice.side is not None:
+        return choice, FULL, params
+    p = reduced_params(params)
+    squeezed = choose_side(obs, conv, p, current_side, force_side)
+    if squeezed.side is not None:
+        return squeezed, REDUCED, p
+    return choice, FULL, params
 
 
 def choose_side(obs, conv, params, current_side=None, force_side=None):
@@ -354,6 +387,7 @@ class PlanResult:
     released: str = None             # Spliner: the release condition met this cycle, if any
     replanned: bool = False          # Spliner: the committed evasion was re-planned this cycle
     speed_cap: float = 0.0           # m/s while FOLLOWING (matching a moving obstacle); 0 = none
+    tier: str = None                 # EVADING: 'full' margins, or 'reduced' (the squeeze)
 
     @property
     def collision_free(self):
@@ -372,20 +406,22 @@ def plan(ego_s, ego_d, obstacles, conv, params, current_side=None):
         return PlanResult(CLEAR, 'clear')
 
     obs = ahead[0]
-    choice = choose_side(obs, conv, params, current_side)
+    choice, tier, p = choose_side_tiered(obs, conv, params, current_side)
     if choice.side is None:
-        return PlanResult(NO_ROOM, f'trailing: {choice.reason}', obstacle=obs)
+        return PlanResult(NO_ROOM, f'trailing: {choice.reason} (full and reduced margins)',
+                          obstacle=obs)
 
-    built = build_evasion(ego_s, ego_d, obs, choice, conv, params)
+    built = build_evasion(ego_s, ego_d, obs, choice, conv, p)
     if built is None:
         return PlanResult(TOO_CLOSE, 'too close to plan an evasion', obstacle=obs)
 
     s, d, v = built
-    if not path_clear(s, d, obstacles, conv, params):
+    if not path_clear(s, d, obstacles, conv, p):
         return PlanResult(NO_ROOM, f'trailing: the way {choice.side} is blocked by another '
                                    f'obstacle', obstacle=obs)
-    return PlanResult(EVADING, f'overtaking {choice.side} ({choice.reason})',
-                      side=choice.side, obstacle=obs, s=s, d=d, v=v)
+    note = f'overtaking {choice.side} ({choice.reason}'
+    note += '; reduced margins)' if tier == REDUCED else ')'
+    return PlanResult(EVADING, note, side=choice.side, obstacle=obs, s=s, d=d, v=v, tier=tier)
 
 
 REGIONS = 'regions'                               # plan on collision regions
@@ -503,6 +539,7 @@ class Commitment:
     side: str
     obstacle: object
     note: str
+    tier: str = FULL
 
 
 class Spliner:
@@ -611,19 +648,21 @@ class Spliner:
     def _replan(self, ego_s, ego_d, obstacles):
         """RE-PLAN ON THE COMMITTED SIDE. Returns a PlanResult, or the release reason."""
         c, obs = self.committed, self._current
-        choice = choose_side(obs, self.conv, self.params, force_side=c.side)
+        choice, tier, p = choose_side_tiered(obs, self.conv, self.params, force_side=c.side,
+                                             tier=c.tier)
         if choice.side is None:
             return 'no room on the committed side'
-        built = build_evasion(ego_s, ego_d, obs, choice, self.conv, self.params)
+        built = build_evasion(ego_s, ego_d, obs, choice, self.conv, p)
         if built is None:
             return 'too close'
         s, d, v = built
-        if not path_clear(s, d, obstacles, self.conv, self.params):
+        if not path_clear(s, d, obstacles, self.conv, p):
             return 'blocked'
-        note = f'overtaking {c.side} (re-planned: the region moved)'
-        self.committed = Commitment(s, d, v, c.side, obs, note)
+        note = f'overtaking {c.side} (re-planned: the region moved'
+        note += '; reduced margins)' if tier == REDUCED else ')'
+        self.committed = Commitment(s, d, v, c.side, obs, note, tier)
         return PlanResult(EVADING, note, side=c.side, obstacle=obs, s=s, d=d, v=v,
-                          committed=True, replanned=True)
+                          committed=True, replanned=True, tier=tier)
 
     def step(self, ego_s, ego_d, obstacles):
         released = None
@@ -646,7 +685,7 @@ class Spliner:
         result.released = released
         if result.status == EVADING:
             self.committed = Commitment(result.s, result.d, result.v, result.side,
-                                        result.obstacle, result.note)
+                                        result.obstacle, result.note, result.tier)
             self.side = result.side
             self.rejoining = False
         elif result.status == CLEAR and self.rejoining:
