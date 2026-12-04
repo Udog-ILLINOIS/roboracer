@@ -29,6 +29,23 @@ assert sklearn.__version__ == '1.3.2', sklearn.__version__
 print('ROS Python: scikit-learn', sklearn.__version__, 'numpy', numpy.__version__, 'scipy', scipy.__version__)
 "
 
+# OSQP for the FSDP MPC QP (planning/fsdp_*), in ROS's Python. Pinned to 0.6.3 with qdldl
+# 0.1.7.post0: both have cp310 manylinux wheels built before NumPy 2 (2024), so they load on apt's
+# numpy 1.21. osqp 0.6.7 and qdldl 0.1.9 post-date that and are not used. --no-deps keeps apt's
+# numpy and scipy; the wheels' own requirements (numpy >= 1.7, scipy >= 0.13.2) are met.
+pip3 install --no-cache-dir --no-deps osqp==0.6.3 qdldl==0.1.7.post0
+python3 -c "
+import osqp, numpy as np, scipy.sparse as sp
+assert osqp.__version__ == '0.6.3', osqp.__version__
+# min 0.5 x^2 - x  s.t.  0 <= x <= 1 has x = 1
+prob = osqp.OSQP()
+prob.setup(P=sp.csc_matrix([[1.0]]), q=np.array([-1.0]), A=sp.csc_matrix([[1.0]]),
+           l=np.array([0.0]), u=np.array([1.0]), verbose=False)
+x = prob.solve().x
+assert abs(x[0] - 1.0) < 1e-4, x
+print('ROS Python: osqp', osqp.__version__, 'solves the bound-constrained test QP, x =', x[0])
+"
+
 git clone --quiet "$TUM_REPO" "$TUM_DIR"
 git -C "$TUM_DIR" checkout --quiet "$TUM_COMMIT"
 # Scaling factors / yaw-rate bound configurable for a 1/10 car, the yaw-moment arm fix, and open
