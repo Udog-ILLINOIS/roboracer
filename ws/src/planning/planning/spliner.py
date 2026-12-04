@@ -560,6 +560,23 @@ def plan_inputs(now, max_age, ego_received, regions_received, trailing=False,
     return mode, None
 
 
+def _follow(nearest, gap, trail_gap, params, reason, ego_v):
+    """FOLLOWING behind a moving obstacle, or NO_ROOM only for a time to contact under ttc_min."""
+    if ego_v is not None:
+        closing = float(ego_v) - float(nearest.vs)
+        if closing > 0.0 and gap / closing < params.ttc_min:
+            return PlanResult(NO_ROOM, f'trailing: {reason}; time to contact {gap / closing:.1f} s '
+                                       f'with a moving obstacle {gap:.1f} m ahead',
+                              obstacle=nearest)
+    vs = float(nearest.vs)
+    cap = vs - params.follow_gain * max(0.0, trail_gap - gap)
+    # Floor: match a slow opponent (never faster than it), and never zero
+    floor = min(params.follow_min_speed, max(vs, params.follow_creep_speed))
+    cap = max(cap, floor)
+    return PlanResult(FOLLOWING, f'trailing: {reason}; following a moving obstacle {gap:.1f} m '
+                                 f'ahead at {cap:.1f} m/s', obstacle=nearest, speed_cap=cap)
+
+
 def trail(result, ego_s, perceived, conv, params, trail_gap, reason, ego_v=None):
     """Trailing's verdict on result, a plan made on the static perceived obstacles only.
 
@@ -589,28 +606,23 @@ def trail(result, ego_s, perceived, conv, params, trail_gap, reason, ego_v=None)
     # (checked below), is still a stop.
     too_close_moving = (result.status == TOO_CLOSE and result.obstacle is not None
                         and not result.obstacle.is_static)
+    # An evasion round a STATIC obstacle is not abandoned for a moving car: following would
+    # drive the raceline into the static one. It stops (NO_ROOM) as before.
+    static_evasion = (result.status == EVADING and result.obstacle is not None
+                      and result.obstacle.is_static)
     if gap < trail_gap or too_close_moving:
         if result.status == NO_ROOM or (result.status == TOO_CLOSE and not too_close_moving):
             return result          # already a stop: never turn a stop into a follow
-        if result.status == EVADING:
-            return PlanResult(NO_ROOM, f'trailing: {reason}; moving obstacle {gap:.1f} m ahead',
-                              obstacle=nearest)
-        if ego_v is not None:
-            closing = float(ego_v) - float(nearest.vs)
-            if closing > 0.0 and gap / closing < params.ttc_min:
-                return PlanResult(NO_ROOM, f'trailing: {reason}; time to contact {gap / closing:.1f} s '
-                                           f'with a moving obstacle {gap:.1f} m ahead',
-                                  obstacle=nearest)
-        vs = float(nearest.vs)
-        cap = vs - params.follow_gain * max(0.0, trail_gap - gap)
-        # Floor: match a slow opponent (never faster than it), and never zero
-        floor = min(params.follow_min_speed, max(vs, params.follow_creep_speed))
-        cap = max(cap, floor)
-        return PlanResult(FOLLOWING, f'trailing: {reason}; following a moving obstacle {gap:.1f} m '
-                                     f'ahead at {cap:.1f} m/s', obstacle=nearest, speed_cap=cap)
+        if static_evasion:
+            return PlanResult(NO_ROOM, f'trailing: {reason}; moving obstacle {gap:.1f} m ahead '
+                                       f'on a round a static obstacle', obstacle=nearest)
+        return _follow(nearest, gap, trail_gap, params, reason, ego_v)
     if result.status == EVADING and not path_clear(result.s, result.d, moving, conv, params):
-        return PlanResult(NO_ROOM, f'trailing: {reason}; a moving obstacle is on the way '
-                                   f'{result.side}', obstacle=nearest)
+        if static_evasion:         # a static obstacle round which a moving car is on the way: stop
+            return PlanResult(NO_ROOM, f'trailing: {reason}; a moving obstacle is on the way '
+                                       f'{result.side}', obstacle=nearest)
+        # A moving car on the evasion path of a moving obstacle: abandon it and follow
+        return _follow(nearest, gap, trail_gap, params, reason, ego_v)
     return result
 
 

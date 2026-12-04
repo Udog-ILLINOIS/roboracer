@@ -886,6 +886,34 @@ def test_too_close_behind_a_moving_obstacle_still_stops_on_time_to_contact(track
     assert r.status == NO_ROOM and 'time to contact' in r.note and not r.collision_free
 
 
+def test_an_evasion_into_a_moving_car_inside_the_gap_is_abandoned_for_a_follow(track, params):
+    """An EVADING plan (round a moving obstacle) with a moving car inside trail_gap: follow."""
+    evader = moving(6.0, d_center=-0.5)
+    r = trail(PlanResult(EVADING, 'overtaking left', side=LEFT, obstacle=evader), 0.0,
+              [moving(2.5, vs=1.0)], track, params, 2.0, TRAIL_COLD)
+    assert r.status == FOLLOWING and r.collision_free and r.speed_cap > 0.0
+
+
+def test_a_moving_car_on_the_evasion_path_is_followed_not_stopped(track, params):
+    """Evading a moving obstacle; another moving car sits on the evasion path (outside the
+    gap): the evasion is abandoned and the car follows at a non-zero cap."""
+    evader = moving(5.0, d_center=-0.5)
+    sp = Spliner(track, params)
+    first = sp.step(0.0, 0.0, [evader])
+    assert first.status == EVADING and first.obstacle is evader
+    car = moving(7.5, d_center=0.4)
+    r = trail(first, 0.0, [evader, car], track, params, 2.0, TRAIL_COLD)
+    assert r.status == FOLLOWING and r.collision_free and r.speed_cap > 0.0
+
+
+def test_an_evasion_round_a_static_obstacle_with_a_moving_car_inside_the_gap_still_stops(track, params):
+    """Zero speed stays for the static obstacle round which the car is evading."""
+    cone = FakeObs(6.0, d_center=-0.5)
+    r = trail(PlanResult(EVADING, 'overtaking left', side=LEFT, obstacle=cone), 0.0,
+              [moving(2.5, vs=1.0)], track, params, 2.0, TRAIL_COLD)
+    assert r.status == NO_ROOM and not r.collision_free
+
+
 def test_an_upstream_stop_is_never_turned_into_a_follow(track, params):
     opp = moving(2.5, vs=1.0)
     stop = PlanResult(NO_ROOM, 'trailing: no feasible side')
