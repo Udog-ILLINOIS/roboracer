@@ -222,10 +222,12 @@ def test_width_without_bounds_raises(circle):
 FIX = os.path.join(os.path.dirname(__file__), 'fixtures')
 
 
-@pytest.mark.skipif(not os.path.exists(os.path.join(FIX, 'raceline.csv')),
-                    reason='no raceline fixture')
+REAL_RACELINE = os.path.join(FIX, 'porto_odom_trial', 'raceline.csv')
+
+
+@pytest.mark.skipif(not os.path.exists(REAL_RACELINE), reason='no raceline fixture')
 def test_from_raceline_matches_its_own_s_column():
-    conv = FrenetConverter.from_raceline(os.path.join(FIX, 'raceline.csv'))
+    conv = FrenetConverter.from_raceline(REAL_RACELINE)
     s, d = conv.to_frenet(conv.xy[:, 0], conv.xy[:, 1])
     assert np.allclose(d, 0, atol=5e-3)
     assert np.allclose(conv.ds(conv.s, s), 0, atol=5e-3)
@@ -313,3 +315,12 @@ def test_tum_raceline_round_trip_heading_and_offsets(tmp_path):
     s_back, d_back = conv.to_frenet(xq, yq)
     np.testing.assert_allclose(d_back, 0.3, atol=5e-3)
     np.testing.assert_allclose(s_back, sq, atol=5e-3)
+
+
+def test_real_porto_raceline_heading_is_the_direction_of_its_path():
+    # A real build_raceline output (not synthetic): the heading the converter reports must be the
+    # direction the path actually runs, in the ROS yaw convention (0 along +x).
+    from planning.frenet import geometric_yaw, wrap_to_pi
+    conv = FrenetConverter.from_raceline(REAL_RACELINE)
+    diff = wrap_to_pi(np.asarray(conv.heading_at(conv.s)) - geometric_yaw(conv.xy))
+    assert np.max(np.abs(diff)) < 0.05
