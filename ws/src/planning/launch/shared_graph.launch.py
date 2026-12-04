@@ -5,6 +5,7 @@
         [use_sim_time:=true] [opponent_mode:=constant_speed] [opponent_speed:=2.0]
         [opponent_s0:=5.0] [opponent_d:=0.0] [opponent_seed:=0] [opponent_max_range:=10.0]
         [tracker:=true|false] [gp:=none|dense] [opponent_truth_topic:=]
+        [detector:=fake|oracle] [sim_only:=true] [oracle_truth_topic:=/autodrive/roboracer_2/odom]
 
 Starts, in one launch:
 
@@ -82,6 +83,16 @@ def graph(context):
     gp = LaunchConfiguration('gp').perform(context).lower()
     if gp not in ('none', 'dense'):
         raise RuntimeError(f'gp must be none or dense, got {gp!r}')
+    detector = LaunchConfiguration('detector').perform(context).lower()
+    if detector not in ('fake', 'oracle'):
+        raise RuntimeError(f'detector must be fake or oracle, got {detector!r}')
+    if detector == 'oracle':
+        # SIM ONLY: the oracle publishes another car's ground truth as a detection.
+        if LaunchConfiguration('sim_only').perform(context).lower() != 'true':
+            raise RuntimeError('detector:=oracle is SIM ONLY (ground truth as a detection); '
+                               'pass sim_only:=true, and only in the simulator')
+        if not tracked:
+            raise RuntimeError('detector:=oracle needs tracker:=true: it feeds /perception/detections')
 
     def node(executable, extra=None):
         return Node(package='planning', executable=executable, output='screen',
@@ -109,7 +120,10 @@ def graph(context):
         node('global_waypoints_publisher_node'),
         plain('state_machine_stub_node', {'state': LaunchConfiguration('state')}),
         node('frenet_state_node'),
-        node('fake_opponent_node', opponent),
+        *([node('fake_opponent_node', opponent)] if detector == 'fake' else
+          [node('oracle_detector_node', {'sim_only': True,
+                                         'truth_topic': LaunchConfiguration('oracle_truth_topic'),
+                                         'out_topic': '/perception/detections'})]),
         *(tracker if tracked else []),
         node('opponent_trajectory_node'),
         *([node('dense_gp_opp_traj_node')] if gp == 'dense' else []),
@@ -146,6 +160,14 @@ def generate_launch_description():
         DeclareLaunchArgument('opponent_truth_topic', default_value='',
                               description='evaluation only: publish the fake opponent\'s true '
                                           'pose here (PoseStamped, map); empty = off'),
+        DeclareLaunchArgument('detector', default_value='fake',
+                              description='fake: fake_opponent_node (software opponent). oracle: '
+                                          'SIM ONLY, car 2\'s ground truth as the detection '
+                                          '(needs sim_only:=true and tracker:=true)'),
+        DeclareLaunchArgument('sim_only', default_value='false',
+                              description='must be true for detector:=oracle; never on the car'),
+        DeclareLaunchArgument('oracle_truth_topic', default_value='/autodrive/roboracer_2/odom',
+                              description='detector:=oracle: the other car\'s sim-world odometry'),
         DeclareLaunchArgument('gp', default_value='none',
                               description='the main GP: none (wait for one) | dense '
                                           '(Predictive Spliner\'s, dense_gp_opp_traj_node)'),

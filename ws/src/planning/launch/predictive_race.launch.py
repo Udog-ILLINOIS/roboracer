@@ -7,6 +7,7 @@ our spliner -> pure pursuit.
         [speed_scale:=0.5] [max_speed:=0.0]
         [opponent_mode:=weaving] [opponent_speed:=2.0] [opponent_s0:=5.0] [opponent_d:=0.0]
         [opponent_seed:=0] [opponent_max_range:=10.0] [opponent_truth_topic:=]
+        [detector:=fake|oracle] [sim_only:=true] [oracle_truth_topic:=/autodrive/roboracer_2/odom]
         [use_sim_time:=true]
 
 Starts:
@@ -62,7 +63,8 @@ from perception.tracks import tracks_dir
 
 PASSED_TO_SHARED_GRAPH = ('track', 'localizer', 'state', 'use_sim_time', 'opponent_mode',
                           'opponent_speed', 'opponent_s0', 'opponent_d', 'opponent_seed',
-                          'opponent_max_range', 'opponent_truth_topic')
+                          'opponent_max_range', 'opponent_truth_topic', 'detector', 'sim_only',
+                          'oracle_truth_topic')
 
 
 def chain(context):
@@ -121,6 +123,11 @@ def generate_launch_description():
         DeclareLaunchArgument('opponent_max_range', default_value='10.0'),
         DeclareLaunchArgument('opponent_truth_topic', default_value='',
                               description='evaluation only: the fake opponent\'s true pose'),
+        DeclareLaunchArgument('detector', default_value='fake',
+                              description='fake: fake_opponent_node. oracle: SIM ONLY, the other '
+                                          'car\'s ground truth as the detection (sim_only:=true)'),
+        DeclareLaunchArgument('sim_only', default_value='false'),
+        DeclareLaunchArgument('oracle_truth_topic', default_value='/autodrive/roboracer_2/odom'),
         DeclareLaunchArgument('use_sim_time', default_value='true'),
         SetParameter(name='use_sim_time',
                      value=ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)),
