@@ -39,10 +39,13 @@ import osqp, numpy as np, scipy.sparse as sp
 assert osqp.__version__ == '0.6.3', osqp.__version__
 # min 0.5 x^2 - x  s.t.  0 <= x <= 1 has x = 1
 prob = osqp.OSQP()
+# eps 1e-8: osqp's default 1e-3 stops at ~0.999, which is correct to its own tolerance
 prob.setup(P=sp.csc_matrix([[1.0]]), q=np.array([-1.0]), A=sp.csc_matrix([[1.0]]),
-           l=np.array([0.0]), u=np.array([1.0]), verbose=False)
-x = prob.solve().x
-assert abs(x[0] - 1.0) < 1e-4, x
+           l=np.array([0.0]), u=np.array([1.0]), verbose=False, eps_abs=1e-8, eps_rel=1e-8)
+res = prob.solve()
+x = res.x
+assert res.info.status == 'solved', res.info.status
+assert abs(x[0] - 1.0) < 1e-6, x
 print('ROS Python: osqp', osqp.__version__, 'solves the bound-constrained test QP, x =', x[0])
 "
 
