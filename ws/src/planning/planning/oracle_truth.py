@@ -7,12 +7,88 @@ oracle_detector_node refuses to start unless it is told it is sim-only (require_
 This module imports no ROS, so it is unit tested without a workspace.
 """
 
+import json
 import math
 import os
+import socket
+import threading
 
 from planning.opponent_models import MotionModel, OpponentState
 
 ORIGIN_KEYS = ('x_m', 'y_m', 'yaw_rad')
+
+
+def parse_cars_reply(line, car=2):
+    """One line of the simulator control port's `cars` reply (JSON), for one car (1-based).
+
+    Returns (x, y, yaw) in the SIM WORLD frame, metres and radians. The reply has no timestamp:
+    the caller stamps it on receipt.
+    """
+    obj = json.loads(line)
+    if obj.get('ok') is not True:
+        raise ValueError(f'ctl cars not ok: {line[:200]!r}')
+    for c in obj.get('cars', []):
+        if c.get('car') == car:
+            vals = (float(c['x']), float(c['y']), float(c['yaw']))
+            if not all(math.isfinite(v) for v in vals):
+                raise ValueError(f'car {car} pose not finite: {vals}')
+            return vals
+    raise ValueError(f'car {car} not in ctl cars reply')
+
+
+def fetch_cars_line(host, port, timeout=0.1):
+    """Send `cars` to the control port and read one JSON line back. Raises on timeout or EOF."""
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.sendall(b'cars\n')
+        buf = b''
+        while not buf.endswith(b'\n'):
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    if not buf:
+        raise ConnectionError('ctl closed without a reply')
+    return buf.decode('utf-8').strip()
+
+
+class CtlPoller:
+    """Latest car pose from the simulator control port, stamped on receipt (sim only).
+
+    poll_once() does one `cars` round trip and keeps the pose with the caller's receipt time.
+    A failed poll keeps the previous sample, so fresh() goes stale instead of repeating a
+    failure as if it were new. Thread-safe: the node runs poll_once on its own thread so a
+    slow port never stalls the detector's tick.
+    """
+
+    def __init__(self, host, port, car=2, timeout=0.1, fetch=fetch_cars_line):
+        self.host, self.port, self.car = host, int(port), int(car)
+        self.timeout = float(timeout)
+        self._fetch = fetch
+        self._lock = threading.Lock()
+        self._latest = None        # (t_receipt, x, y, yaw) in the sim world frame
+        self.errors = 0
+
+    def poll_once(self, t):
+        """One round trip. Returns True if a new sample was stored."""
+        try:
+            line = self._fetch(self.host, self.port, self.timeout)
+            x, y, yaw = parse_cars_reply(line, self.car)
+        except (OSError, ValueError) as err:
+            with self._lock:
+                self.errors += 1
+            self._last_error = str(err)
+            return False
+        with self._lock:
+            self._latest = (float(t), x, y, yaw)
+        return True
+
+    def fresh(self, now, max_age):
+        """The latest sample if it was received within max_age seconds of now, else None."""
+        with self._lock:
+            latest = self._latest
+        if latest is None or now - latest[0] > max_age:
+            return None
+        return latest
 
 
 def require_sim_only(flag):

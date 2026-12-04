@@ -6,6 +6,7 @@
         [opponent_s0:=5.0] [opponent_d:=0.0] [opponent_seed:=0] [opponent_max_range:=10.0]
         [tracker:=true|false] [gp:=none|dense] [opponent_truth_topic:=]
         [detector:=fake|oracle] [sim_only:=true] [oracle_truth_topic:=/autodrive/roboracer_2/odom]
+        [oracle_truth_source:=topic|ctl] [oracle_ctl_host:=127.0.0.1] [oracle_ctl_port:=4580]
 
 Starts, in one launch:
 
@@ -122,7 +123,10 @@ def graph(context):
         node('frenet_state_node'),
         *([node('fake_opponent_node', opponent)] if detector == 'fake' else
           [node('oracle_detector_node', {'sim_only': True,
+                                         'truth_source': LaunchConfiguration('oracle_truth_source'),
                                          'truth_topic': LaunchConfiguration('oracle_truth_topic'),
+                                         'ctl_host': LaunchConfiguration('oracle_ctl_host'),
+                                         'ctl_port': LaunchConfiguration('oracle_ctl_port'),
                                          'out_topic': '/perception/detections'})]),
         *(tracker if tracked else []),
         node('opponent_trajectory_node'),
@@ -167,7 +171,13 @@ def generate_launch_description():
         DeclareLaunchArgument('sim_only', default_value='false',
                               description='must be true for detector:=oracle; never on the car'),
         DeclareLaunchArgument('oracle_truth_topic', default_value='/autodrive/roboracer_2/odom',
-                              description='detector:=oracle: the other car\'s sim-world odometry'),
+                              description='detector:=oracle, truth_source:=topic: the other car\'s '
+                                          'sim-world odometry'),
+        DeclareLaunchArgument('oracle_truth_source', default_value='topic',
+                              description='detector:=oracle: topic (odometry) | ctl (control port '
+                                          '`cars` poll, car 2; SIM ONLY)'),
+        DeclareLaunchArgument('oracle_ctl_host', default_value='127.0.0.1'),
+        DeclareLaunchArgument('oracle_ctl_port', default_value='4580'),
         DeclareLaunchArgument('gp', default_value='none',
                               description='the main GP: none (wait for one) | dense '
                                           '(Predictive Spliner\'s, dense_gp_opp_traj_node)'),

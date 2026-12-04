@@ -22,6 +22,8 @@ truth. TRUTH IS NOT PERCEPTION: nothing about this node is a validated opponent 
 
 import math
 import os
+import threading
+import time
 
 import numpy as np
 import rclpy
@@ -32,7 +34,8 @@ from rclpy.node import Node
 from f1t_msgs.msg import Obstacle, ObstacleArray
 from planning.frenet import FrenetConverter
 from planning.opponent_models import SensorModel, observe
-from planning.oracle_truth import TruthMotion, load_map_origin, require_sim_only, world_to_map
+from planning.oracle_truth import (CtlPoller, TruthMotion, load_map_origin, require_sim_only,
+                                   world_to_map)
 
 
 class OracleDetectorNode(Node):
@@ -48,6 +51,19 @@ class OracleDetectorNode(Node):
         self.reference = p('reference', 'raceline')
         ego_topic = p('ego_topic', '/car_state/odom_frenet')
         truth_topic = p('truth_topic', '/autodrive/roboracer_2/odom')
+        # topic: the other car's odometry topic (only in a domain that has it).
+        # ctl: poll the simulator control port's `cars` reply (car 2) on a thread; the pose is
+        # stale past ctl_max_age and then nothing is published for it.
+        self.truth_source = p('truth_source', 'topic')
+        ctl_host = p('ctl_host', '127.0.0.1')
+        ctl_port = int(p('ctl_port', 4580))
+        ctl_car = int(p('ctl_car', 2))
+        ctl_rate = float(p('ctl_rate', 20.0))
+        self.ctl_max_age = float(p('ctl_max_age', 0.2))
+        if self.truth_source not in ('topic', 'ctl'):
+            raise RuntimeError(f"truth_source must be 'topic' or 'ctl', not {self.truth_source!r}")
+        if ctl_rate <= 0.0 or ctl_rate > 20.0:
+            raise RuntimeError('ctl_rate must be in (0, 20] Hz: the sim control port is not for more')
         out_topic = p('out_topic', '/perception/detections')
         self.max_range = float(p('max_range', 10.0))
         rate = float(p('rate', 40.0))
@@ -70,15 +86,33 @@ class OracleDetectorNode(Node):
         self.rng = np.random.default_rng(0)       # unused: the sensor model is noise-free
         self.ego_s = None
         self.t0 = self.get_clock().now()
+        self._last_ctl_t = None
 
         self.pub = self.create_publisher(ObstacleArray, out_topic, 10)
-        self.create_subscription(Odometry, truth_topic, self.truth_cb, 10)
+        if self.truth_source == 'topic':
+            self.create_subscription(Odometry, truth_topic, self.truth_cb, 10)
+            truth_desc = truth_topic
+        else:
+            self.poller = CtlPoller(ctl_host, ctl_port, car=ctl_car)
+            self._ctl_period = 1.0 / ctl_rate
+            threading.Thread(target=self._ctl_loop, daemon=True).start()
+            truth_desc = f'ctl {ctl_host}:{ctl_port} car {ctl_car}'
         self.create_subscription(Odometry, ego_topic, self.ego_cb, 10)
         self.create_timer(1.0 / rate, self.tick)
 
         self.get_logger().warn(
-            f'SIM ONLY: oracle detector on {track_name} publishes {truth_topic} (ground truth) '
+            f'SIM ONLY: oracle detector on {track_name} publishes {truth_desc} (ground truth) '
             f'on {out_topic}. Not perception; never on the car.')
+
+    def _ctl_loop(self):
+        while True:
+            self.poller.poll_once(self.now())
+            time.sleep(self._ctl_period)
+
+    def _truth_frenet(self, x, y, yaw):
+        x, y, yaw = world_to_map(self.origin, x, y, yaw)
+        s, d = self.conv.to_frenet(x, y)
+        return float(np.asarray(s).reshape(-1)[0]), float(np.asarray(d).reshape(-1)[0])
 
     def now(self):
         return (self.get_clock().now() - self.t0).nanoseconds * 1e-9
@@ -89,16 +123,28 @@ class OracleDetectorNode(Node):
     def truth_cb(self, msg):
         q = msg.pose.pose.orientation
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-        x, y, yaw = world_to_map(self.origin, msg.pose.pose.position.x,
-                                 msg.pose.pose.position.y, yaw)
-        s, d = self.conv.to_frenet(x, y)
-        self.motion.update(self.now(), float(np.asarray(s).reshape(-1)[0]),
-                           float(np.asarray(d).reshape(-1)[0]))
+        s, d = self._truth_frenet(msg.pose.pose.position.x, msg.pose.pose.position.y, yaw)
+        self.motion.update(self.now(), s, d)
+
+    def _ctl_update(self, now):
+        """Feed the newest ctl sample to the motion model, once; False when it is stale/absent."""
+        sample = self.poller.fresh(now, self.ctl_max_age)
+        if sample is None:
+            return False
+        t, x, y, yaw = sample
+        if t != self._last_ctl_t:
+            s, d = self._truth_frenet(x, y, yaw)
+            self.motion.update(t, s, d)
+            self._last_ctl_t = t
+        return True
 
     def tick(self):
         msg = ObstacleArray()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = f'frenet/{self.reference}'
+        if self.truth_source == 'ctl' and not self._ctl_update(self.now()):
+            self.pub.publish(msg)          # no fresh truth: publish nothing, not a stale car
+            return
         if self.ego_s is not None and self.motion.has_state:
             obs = observe(self.motion, self.now(), self.ego_s, self.lap, self.sensor, self.rng)
             if obs is not None:

@@ -85,3 +85,119 @@ def test_observe_reports_the_truth_exactly_within_range_and_nothing_beyond():
     assert obs.s_center == pytest.approx(15.0)
     assert obs.d_center == pytest.approx(0.4)
     assert observe(m, 0.025, ego_s=1.0, lap_length=lap, sensor=sensor, rng=rng) is None
+
+
+# ------------------------------------------------------------------ ctl port (sim only)
+
+import json as _json  # noqa: E402
+import os as _os  # noqa: E402
+import socket as _socket  # noqa: E402
+import threading as _threading  # noqa: E402
+
+from planning.oracle_truth import (CtlPoller, fetch_cars_line,  # noqa: E402
+                                   parse_cars_reply)
+
+_FIXTURE = _os.path.join(_os.path.dirname(__file__), 'fixtures', 'ctl_cars_reply.json')
+
+
+def _sample_line():
+    with open(_FIXTURE) as f:
+        return f.read().strip()
+
+
+def test_parse_reads_car_2_from_the_real_reply():
+    obj = _json.loads(_sample_line())
+    want = next(c for c in obj['cars'] if c['car'] == 2)
+    assert parse_cars_reply(_sample_line(), car=2) == (want['x'], want['y'], want['yaw'])
+
+
+def test_parse_refuses_a_reply_that_is_not_ok():
+    bad = _json.dumps({'ok': False, 'cars': []})
+    with pytest.raises(ValueError, match='not ok'):
+        parse_cars_reply(bad, car=2)
+
+
+def test_parse_refuses_a_missing_car():
+    with pytest.raises(ValueError, match='not in ctl cars reply'):
+        parse_cars_reply(_json.dumps({'ok': True, 'cars': [{'car': 1, 'x': 0, 'y': 0, 'yaw': 0}]}),
+                         car=2)
+
+
+def test_parse_refuses_a_non_finite_pose():
+    line = _json.dumps({'ok': True, 'cars': [{'car': 2, 'x': 'nan', 'y': 0.0, 'yaw': 0.0}]})
+    with pytest.raises(ValueError, match='not finite'):
+        parse_cars_reply(line, car=2)
+
+
+def test_parse_refuses_malformed_json():
+    with pytest.raises(ValueError):
+        parse_cars_reply('{"ok": tru', car=2)
+
+
+def _serve_once(reply):
+    """A local TCP server that answers one `cars` request with `reply` bytes, then closes."""
+    srv = _socket.socket()
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(1)
+    seen = {}
+
+    def run():
+        conn, _ = srv.accept()
+        with conn:
+            seen['req'] = conn.recv(64)
+            if reply is not None:
+                conn.sendall(reply)
+        srv.close()
+
+    _threading.Thread(target=run, daemon=True).start()
+    return srv.getsockname()[1], seen
+
+
+def test_fetch_sends_cars_and_reads_one_line():
+    port, seen = _serve_once(_sample_line().encode() + b'\n')
+    line = fetch_cars_line('127.0.0.1', port, timeout=2.0)
+    assert seen['req'] == b'cars\n'
+    assert _json.loads(line)['ok'] is True
+
+
+def test_fetch_without_a_reply_raises():
+    port, _ = _serve_once(None)
+    with pytest.raises(ConnectionError):
+        fetch_cars_line('127.0.0.1', port, timeout=2.0)
+
+
+def test_poller_stores_the_pose_with_the_receipt_time():
+    poller = CtlPoller('h', 1, car=2, fetch=lambda *a: _sample_line())
+    assert poller.poll_once(5.0) is True
+    t, x, y, yaw = poller.fresh(5.1, max_age=0.2)
+    assert t == 5.0 and math.isfinite(x) and math.isfinite(yaw)
+
+
+def test_a_stale_sample_is_not_fresh():
+    poller = CtlPoller('h', 1, car=2, fetch=lambda *a: _sample_line())
+    poller.poll_once(5.0)
+    assert poller.fresh(5.25, max_age=0.2) is None
+
+
+def test_a_failed_poll_keeps_the_old_sample_and_goes_stale():
+    replies = [_sample_line(), OSError('timed out')]
+
+    def fetch(*a):
+        r = replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    poller = CtlPoller('h', 1, car=2, fetch=fetch)
+    assert poller.poll_once(5.0) is True
+    assert poller.poll_once(5.1) is False           # a timeout is not a new sample
+    assert poller.errors == 1
+    assert poller.fresh(5.1, max_age=0.2)[0] == 5.0
+    assert poller.fresh(5.3, max_age=0.2) is None   # then it goes stale, nothing repeats
+
+
+def test_a_bad_reply_is_not_stored_as_a_pose():
+    poller = CtlPoller('h', 1, car=2, fetch=lambda *a: '{"ok": false}')
+    assert poller.poll_once(5.0) is False
+    assert poller.fresh(5.0, max_age=0.2) is None
+    assert poller.errors == 1
