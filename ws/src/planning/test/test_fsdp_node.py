@@ -172,5 +172,8 @@ def test_an_mpc_value_error_does_not_kill_the_node(node, monkeypatch):
     feed(node, 5.0, 0.0, 3.0, [])
     node.tick()                                       # must not raise
     assert len(node.status_pub.msgs) == 1
+    # No obstacles: the spliner's fallback says CLEAR (nothing in the way, empty path), which drives the
+    # raceline. A failed MPC is not a stop, and it is not an obstacle.
     status = node.status_pub.msgs[0]
-    assert status.status == 'following' and status.speed_cap > 0.0
+    assert status.status == 'clear'
+    assert len(node.pub.msgs[0].wpnts) == 0
