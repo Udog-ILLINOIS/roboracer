@@ -852,12 +852,10 @@ class Spliner:
         s, d, v = build_rejoin(ego_s, ego_d, self.conv, self.params)
         if not body_fits(raw_s, raw_d, self.conv, self.params):
             # Driven, not refused: a refusal here left the car stopped off the line (live run, c1ad110).
-            # The clamped path is driven at the follow floor, and counted so the rate is visible.
+            # The clamped path is driven at the raceline speed, as 33f0f25 did, and counted so the rate is
+            # visible (manager, 2026-12-04: no crawl).
             self.clamped_rejoins += 1
-            cap = float(self.params.follow_min_speed)
-            v = np.minimum(v, cap)
-            note = (f'rejoining the raceline from d {ego_d:+.2f}, clamped to the track (the body does '
-                    f'not fit): at {cap:.1f} m/s')
+            note = f'rejoining the raceline from d {ego_d:+.2f}, clamped to the track (the body does not fit)'
             if not path_clear(s, d, obstacles, self.conv, self.params):
                 return PlanResult(NO_ROOM, 'trailing: the way back to the raceline is blocked',
                                   released=released)

@@ -35,7 +35,7 @@ def test_a_rejoin_that_does_not_fit_the_track_is_driven_clamped_and_counted(conv
     assert r.status == EVADING
     assert len(r.s) > 0
     assert planner.clamped_rejoins == 1
-    assert float(np.max(r.v)) <= SplinerParams().follow_min_speed + 1e-9
+    assert float(np.max(r.v)) > SplinerParams().follow_min_speed      # the raceline speed, not a crawl
     half = SplinerParams().car_width / 2.0
     assert float(np.max(r.d)) <= 1.0 - half - SplinerParams().bound_margin + 1e-9
 
