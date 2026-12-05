@@ -47,6 +47,32 @@ class Recorder:
 
 
 @pytest.fixture
+def trail_node(ros, tracks):
+    """Trailing on: no collision prediction yet, perception only (the cold start)."""
+    n = fn.FsdpNode(parameter_overrides=[Parameter('tracks_dir', value=str(tracks)),
+                                         Parameter('track_name', value='ring'),
+                                         Parameter('max_ego_age', value=0.2),
+                                         Parameter('trail_obs_topic', value='/perception/obstacles')])
+    n.pub = Recorder()
+    n.status_pub = Recorder()
+    n.marker_pub = Recorder()
+    yield n
+    n.destroy_node()
+
+
+def feed_trail(n, s, d, v, perceived):
+    odom = Odometry()
+    odom.header.stamp = n.get_clock().now().to_msg()
+    odom.pose.pose.position.x = float(s)
+    odom.pose.pose.position.y = float(d)
+    odom.twist.twist.linear.x = float(v)
+    n.ego_cb(odom)
+    arr = ObstacleArray()
+    arr.obstacles = perceived
+    n.perceived_cb(arr)
+
+
+@pytest.fixture
 def node(ros, tracks):
     n = fn.FsdpNode(parameter_overrides=[Parameter('tracks_dir', value=str(tracks)),
                                          Parameter('track_name', value='ring'),
@@ -109,3 +135,27 @@ def test_a_plan_round_the_obstacle_is_published_with_positive_speed(node):
     assert len(msg.wpnts) > 0 and min(w.vx_mps for w in msg.wpnts) > 0.0
     assert msg.ot_line == 'fsdp'
     assert node.status_pub.msgs[0].status == 'evading'
+
+
+def test_a_start_with_no_obstacles_anywhere_still_drives(trail_node):
+    """The chain's deadlock (2026-12-04): no collision prediction, no obstacles. The node must
+    publish a plan the car can drive (CLEAR, empty trajectory, so it follows the raceline), not stall."""
+    feed_trail(trail_node, 5.0, 0.0, 3.0, [])
+    trail_node.tick()
+    assert len(trail_node.status_pub.msgs) == 1, 'the node must publish, not wait for collision prediction'
+    status = trail_node.status_pub.msgs[0]
+    assert status.status == 'clear'
+    assert len(trail_node.pub.msgs[0].wpnts) == 0
+    assert trail_node.last_stale is None
+
+
+def test_a_cold_start_with_a_moving_car_ahead_follows_it(trail_node):
+    """Trailing (no collision prediction): a moving car ahead is followed, never passed blind."""
+    car = wall_across_the_track(8.0, 9.0, is_static=False, vs=2.0)
+    car.d_left, car.d_right = 0.3, -0.3              # not a wall: a car in the lane
+    feed_trail(trail_node, 5.0, 0.0, 3.0, [car])
+    trail_node.tick()
+    status = trail_node.status_pub.msgs[0]
+    assert status.status == 'following'
+    assert status.speed_cap > 0.0
+    assert len(trail_node.pub.msgs[0].wpnts) == 0

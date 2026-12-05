@@ -17,12 +17,14 @@ The spliner's memory (its commitment) is only advanced on the cycles it is used 
 This is a first version; see the limits in fsdp_planner's module doc.
 """
 
+import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
 
 from f1t_msgs.msg import OTWpntArray, PlannerStatus
-from planning.fsdp_planner import FsdpParams, choose_output, plan_mpc
-from planning.spliner import plan_inputs
+
+from planning.fsdp_planner import FsdpParams, Output, choose_output, plan_mpc
+from planning.spliner import REGIONS, plan_inputs, trail
 from planning.spliner_node import SplinerNode
 
 
@@ -52,19 +54,33 @@ class FsdpNode(SplinerNode):
     def tick(self):
         ego_reason = self.ego_gate()
         if ego_reason is not None:
-            stale = ego_reason
+            mode, stale = None, ego_reason
         else:
-            _, stale = plan_inputs(self.now(), self.max_input_age, self.ego_received,
-                                   self.obstacles_received, False)
-        if stale:
-            if stale != self.last_stale:
+            mode, stale = plan_inputs(self.now(), self.max_input_age, self.ego_received,
+                                      self.obstacles_received, self.trailing,
+                                      self.perceived_received, self.force, self.force_received)
+        if stale != self.last_stale:
+            if stale:
                 self.get_logger().error(f'not planning: {stale}')
-                self.last_stale = stale
+            elif self.last_stale is not None:
+                self.get_logger().info('inputs fresh again, planning')
+            self.last_stale = stale
+        if stale:
             return
-        if self.last_stale is not None:
-            self.get_logger().info('inputs fresh again, planning')
-            self.last_stale = None
+        if self.trailing and mode != self.last_mode:
+            what = ('the collision regions' if mode == REGIONS
+                    else f'the tracked obstacles, trailing ({mode})')
+            self.get_logger().warn(f'planning on {what}')
+            self.last_mode = mode
 
+        if mode == REGIONS:
+            out = self._mpc_cycle()
+        else:
+            out = self._trail_cycle(mode)
+        self._publish(out)
+
+    def _mpc_cycle(self):
+        """Collision regions available: the Frenet MPC, with the spliner and the stop/follow rule as fallbacks."""
         now = self.now()
         mpc = plan_mpc(self.ego_s, self.ego_d, self.ego_v, self.obstacles, self.conv, self.fsdp)
         spliner = None
@@ -76,7 +92,22 @@ class FsdpNode(SplinerNode):
         if out.source == 'mpc':
             self.held = out
             self.held_time = now
+        return out
 
+    def _trail_cycle(self, mode):
+        """No usable collision regions yet (or prediction forces trailing): the spliner's own trailing
+        logic on the tracked obstacles. It never plans a pass on a moving car, so the cold start has no
+        blind passes. The MPC waits for the regions."""
+        statics = [o for o in self.perceived if o.is_static]
+        result = trail(self.planner.step(self.ego_s, self.ego_d, statics), self.ego_s,
+                       self.perceived, self.conv, self.params, self.trail_gap, mode,
+                       ego_v=self.ego_v)
+        return Output('trail', result.status, result.note,
+                      np.asarray(result.s, float), np.asarray(result.d, float),
+                      np.asarray(result.v, float), side=result.side,
+                      speed_cap=float(result.speed_cap))
+
+    def _publish(self, out):
         if out.source != self.last_source:
             if out.degraded:
                 self.get_logger().warn(f'fsdp fallback ({out.status}): {out.note}')
