@@ -27,13 +27,47 @@ def conv(tmp_path_factory):
     return FrenetConverter.from_track(str(d))
 
 
-def test_a_rejoin_that_does_not_fit_the_track_is_refused_not_clamped(conv):
-    """Audit item 9: the car is at d = 0.95, outside the body-clear band (edge 1.0, half car 0.15, margin 0.10).
-    The old code clamped the rejoin path into the track and planned it. It must be refused."""
+def test_a_rejoin_that_does_not_fit_the_track_is_driven_clamped_and_counted(conv):
+    """Restored (33f0f25, live-validated): the car at d = 0.95, outside the body band, is not refused.
+    The rejoin is clamped into the track, driven at the follow speed, and counted. Never NO_ROOM."""
     planner = Spliner(conv, SplinerParams())
     r = planner._rejoin(5.0, 0.95, [], None)
-    assert r.status == NO_ROOM
-    assert len(r.s) == 0
+    assert r.status == EVADING
+    assert len(r.s) > 0
+    assert planner.clamped_rejoins == 1
+    assert float(np.max(r.v)) <= SplinerParams().follow_min_speed + 1e-9
+    half = SplinerParams().car_width / 2.0
+    assert float(np.max(r.d)) <= 1.0 - half - SplinerParams().bound_margin + 1e-9
+
+
+def test_a_start_one_to_two_metres_off_behind_a_moving_car_drives_and_rejoins(conv):
+    """Manager's test: the car starts 1.5 m off the raceline (outside the track) with a moving car ahead.
+    It must drive (not stop) and rejoin the line."""
+    planner = Spliner(conv, SplinerParams())
+    planner.rejoining = True    # the state after an evasion ends off the line: the rejoin is what runs
+    car = SimpleNamespace(s_start=8.5, s_end=9.5, d_left=0.3, d_right=-0.3, is_static=False,
+                          vs=2.0, vd=0.0, s_center=9.0, d_center=0.0, id=7)
+    r = trail(planner.step(5.0, 1.5, []), 5.0, [car], conv, SplinerParams(), 2.0, 'test', ego_v=3.0)
+    assert r.status != NO_ROOM
+    assert planner.clamped_rejoins == 1
+    # a moving car ahead does not stop the rejoin: it is driven (EVADING with a path at the follow speed)
+    # or followed at a cap; either way the car moves
+    if r.status == EVADING:
+        assert len(r.s) > 0 and float(np.min(r.v)) > 0.0
+        assert abs(float(r.d[-1])) < 0.05          # the rejoin path ends on the line
+    else:
+        assert r.status == FOLLOWING and r.speed_cap > 0.0
+
+
+def test_an_overlapped_moving_obstacle_is_followed_not_a_negative_ttc_stop(conv):
+    """A car whose nose is past the obstacle's start (gap < 0) with a closing speed is a follow, not a
+    time-to-contact stop at a negative time (the live run's '-0.1 s')."""
+    car = SimpleNamespace(s_start=4.9, s_end=5.9, d_left=0.3, d_right=-0.3, is_static=False,
+                          vs=1.0, vd=0.0, s_center=5.4, d_center=0.0, id=8)
+    r = trail(Spliner(conv, SplinerParams()).step(5.0, 0.0, []), 5.0, [car], conv,
+              SplinerParams(), 2.0, 'test', ego_v=3.0)
+    assert r.status == FOLLOWING
+    assert r.status != NO_ROOM
 
 
 def test_a_rejoin_that_fits_still_rejoins(conv):

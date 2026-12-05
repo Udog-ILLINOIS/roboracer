@@ -85,6 +85,7 @@ class FsdpNode(SplinerNode):
             out = self._mpc_cycle()
         else:
             out = self._trail_cycle(mode)
+        self._report_clamps()
         status, note, cap = self._guard_dropped(out.status, out.note, out.speed_cap)
         if status != out.status:
             out = replace(out, status=status, note=note, speed_cap=cap, degraded=True)

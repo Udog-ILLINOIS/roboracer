@@ -135,6 +135,7 @@ class SplinerNode(Node):
         self.warned_frame = False
         self.bad_frame = None       # the ego frame when it is not frenet/<reference>: degraded FOLLOWING
         self.dropped_at = None      # node clock when an obstacle with non-finite fields was dropped
+        self.clamps_seen = 0        # the planner's clamped-rejoin count, as last reported
         self.follow_cap = None      # speed cap of the last FOLLOWING published, and when
         self.follow_cap_time = None
 
@@ -208,6 +209,15 @@ class SplinerNode(Node):
             self.get_logger().warn(f'{len(obstacles) - len(kept)} {what}(s) with non-finite fields dropped',
                                    throttle_duration_sec=2.0)
         return kept
+
+    def _report_clamps(self):
+        """Warn (throttled) when the planner drove a clamped rejoin since the last report: a count that says
+        whether a rejoin ever did not fit the track (refiner item 9, manager 2026-12-04)."""
+        n = self.planner.clamped_rejoins
+        if n > self.clamps_seen:
+            self.clamps_seen = n
+            self.get_logger().warn(f'rejoin path does not fit the track: driven clamped at the follow speed '
+                                   f'({n} so far)', throttle_duration_sec=2.0)
 
     def _guard_dropped(self, status, note, speed_cap):
         """A recent drop turns an empty CLEAR into FOLLOWING at the last known cap (or stays CLEAR)."""
@@ -283,6 +293,7 @@ class SplinerNode(Node):
                            self.perceived, self.conv, self.params, self.trail_gap, mode,
                            ego_v=self.ego_v)
             self.committed_on_regions = False
+        self._report_clamps()
         s, d, v, side, note = result.s, result.d, result.v, result.side, result.note
         status, note, speed_cap = self._guard_dropped(result.status, note, float(result.speed_cap))
         if result.released:

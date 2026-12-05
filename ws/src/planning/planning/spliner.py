@@ -366,18 +366,23 @@ def body_fits(s, d, conv, params):
                 and np.all(d <= left - half - params.bound_margin + eps))
 
 
-def build_rejoin(ego_s, ego_d, conv, params):
+def build_rejoin(ego_s, ego_d, conv, params, clamp=True):
     """From the car's d back to the raceline, as one smoothstep within max_lateral_slope.
 
-    Returns (s, d, v). See REJOIN.
+    Returns (s, d, v). See REJOIN. clamp=False gives the raw smoothstep (for the body_fits test).
     """
     u_end = max(transition_length(ego_d, params), 4 * params.resolution)
     n = max(int(np.ceil(u_end / params.resolution)) + 1, 2)
     u = np.linspace(0.0, u_end, n)
     d = ego_d * (1.0 - smoothstep(u / u_end))
     s = np.mod(ego_s + u, conv.length)
-    # Not clamped to the track: a rejoin path that does not keep the body clear is refused by
-    # _rejoin (body_fits), the same rule as every other path.
+    # Clamped into the track, as the live-validated baseline (33f0f25). A car already outside the body
+    # band gets a clamped path that _rejoin counts and drives at the follow cap, never a NO_ROOM stop.
+    if clamp:
+        hi, lo = conv.width_at(s)
+        half = params.car_width / 2.0
+        d = np.clip(d, np.asarray(lo) + half + params.bound_margin,
+                    np.asarray(hi) - half - params.bound_margin)
     v = np.asarray(conv.speed_at(s), dtype=float) * params.speed_scale
     return s, d, v
 
@@ -562,9 +567,10 @@ def plan_inputs(now, max_age, ego_received, regions_received, trailing=False,
 
 def _follow(nearest, gap, trail_gap, params, reason, ego_v):
     """FOLLOWING behind a moving obstacle, or NO_ROOM only for a time to contact under ttc_min."""
+    gap = max(0.0, float(gap))   # overlapped (the nose is past its start): a follow, not a negative TTC
     if ego_v is not None:
         closing = float(ego_v) - float(nearest.vs)
-        if closing > 0.0 and gap / closing < params.ttc_min:
+        if closing > 0.0 and gap > 0.0 and gap / closing < params.ttc_min:
             return PlanResult(NO_ROOM, f'trailing: {reason}; time to contact {gap / closing:.1f} s '
                                        f'with a moving obstacle {gap:.1f} m ahead',
                               obstacle=nearest)
@@ -699,6 +705,7 @@ class Spliner:
         self.conv = conv
         self.params = params
         self.committed = None
+        self.clamped_rejoins = 0    # rejoin paths that did not fit the track: driven clamped, counted
         self.side = None            # last side taken, for choose_side's hysteresis
         self.rejoining = False      # an evasion ended off the raceline (REJOIN)
         self._current = None        # the committed obstacle as last seen, for _replan
@@ -841,10 +848,20 @@ class Spliner:
 
     def _rejoin(self, ego_s, ego_d, obstacles, released):
         """The REJOIN path from where the car is, or a refusal if something is on it."""
+        raw_s, raw_d, _ = build_rejoin(ego_s, ego_d, self.conv, self.params, clamp=False)
         s, d, v = build_rejoin(ego_s, ego_d, self.conv, self.params)
-        if not body_fits(s, d, self.conv, self.params):
-            return PlanResult(NO_ROOM, 'trailing: the way back to the raceline does not fit the track',
-                              released=released)
+        if not body_fits(raw_s, raw_d, self.conv, self.params):
+            # Driven, not refused: a refusal here left the car stopped off the line (live run, c1ad110).
+            # The clamped path is driven at the follow floor, and counted so the rate is visible.
+            self.clamped_rejoins += 1
+            cap = float(self.params.follow_min_speed)
+            v = np.minimum(v, cap)
+            note = (f'rejoining the raceline from d {ego_d:+.2f}, clamped to the track (the body does '
+                    f'not fit): at {cap:.1f} m/s')
+            if not path_clear(s, d, obstacles, self.conv, self.params):
+                return PlanResult(NO_ROOM, 'trailing: the way back to the raceline is blocked',
+                                  released=released)
+            return PlanResult(EVADING, note, s=s, d=d, v=v, released=released)
         if not path_clear(s, d, obstacles, self.conv, self.params):
             return PlanResult(NO_ROOM, 'trailing: the way back to the raceline is blocked',
                               released=released)
