@@ -151,7 +151,9 @@ def test_a_start_with_no_obstacles_anywhere_still_drives(trail_node):
 
 def test_a_cold_start_with_a_moving_car_ahead_follows_it(trail_node):
     """Trailing (no collision prediction): a moving car ahead is followed, never passed blind."""
-    car = wall_across_the_track(8.0, 9.0, is_static=False, vs=2.0)
+    # inside trail_gap (2.0 m): the car's nose is at 5.45 m, the car's near edge at 7.0 m, a gap of 1.55 m.
+    # (At 2.55 m the spliner's rule is CLEAR: trailing starts at trail_gap, by design.)
+    car = wall_across_the_track(7.0, 8.0, is_static=False, vs=2.0)
     car.d_left, car.d_right = 0.3, -0.3              # not a wall: a car in the lane
     feed_trail(trail_node, 5.0, 0.0, 3.0, [car])
     trail_node.tick()
