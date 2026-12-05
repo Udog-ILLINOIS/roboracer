@@ -110,6 +110,17 @@ def chain(context):
     ]
 
 
+PLANNERS = ('spliner', 'fsdp')
+
+
+def check_planner(context):
+    """Refuse to launch on an unknown planner. A typo (fdsp) would silently run the spliner otherwise."""
+    value = LaunchConfiguration('planner').perform(context)
+    if value not in PLANNERS:
+        raise RuntimeError(f'planner:={value!r} is not one of {PLANNERS}')
+    return []
+
+
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('track', description='track name under ws/tracks/'),
@@ -148,5 +159,6 @@ def generate_launch_description():
         DeclareLaunchArgument('use_sim_time', default_value='true'),
         SetParameter(name='use_sim_time',
                      value=ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)),
+        OpaqueFunction(function=check_planner),
         OpaqueFunction(function=chain),
     ])

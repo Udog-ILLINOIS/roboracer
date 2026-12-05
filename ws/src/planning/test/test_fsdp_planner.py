@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from planning.frenet import FrenetConverter
-from planning.fsdp_planner import FsdpParams, choose_output, corridor, plan_mpc
+from planning.fsdp_planner import FsdpParams, choose_output, corridor, nearest_obstacle, plan_mpc
 from planning.spliner import CLEAR, EVADING, FOLLOWING, NO_ROOM, PlanResult
 
 R, N = 4.0, 200
@@ -192,3 +192,43 @@ def test_a_static_obstacle_has_no_shift_in_time(conv):
     lb, ub, _ = corridor(ob, s_k, conv, P, t)
     clear_right = ob.d_right - (P.car_width / 2 + P.margin)
     assert ub == pytest.approx([clear_right, clear_right])   # both steps inside, no drift
+
+
+def test_an_obstacle_just_past_the_start_line_is_ahead_of_a_car_approaching_it(conv):
+    """Lap wrap (audit HIGH 1): the car is 0.5 m before the line, the obstacle 0.8 m after it.
+    It is ahead by 1.3 m and must be found and corridored, not dropped."""
+    L = float(conv.length)
+    ego_s = L - 0.5
+    ob = obstacle(0.8, 1.8, d_left=0.4, d_right=0.1)
+    assert nearest_obstacle([ob], ego_s, conv, P) is ob
+    s_k = np.array([L + 0.3, L + 1.0])            # reference s is not wrapped, as in plan_mpc
+    lb, ub, side = corridor(ob, s_k, conv, P, np.zeros(2), ego_s=ego_s)
+    clear_right = ob.d_right - (P.car_width / 2 + P.margin)
+    assert side == 'right'
+    assert ub[0] == pytest.approx(float(conv.width_at(s_k[0])[0]) - P.car_width / 2)   # 0.3 ahead: not in window yet
+    assert ub[1] == pytest.approx(clear_right)                                          # 1.0 ahead: inside
+
+
+def test_an_obstacle_the_car_is_inside_is_nearest_not_dropped(conv):
+    """The car is inside the obstacle's footprint: it is still the nearest, not passed."""
+    ob = obstacle(4.8, 6.0, d_left=0.4, d_right=0.1)
+    assert nearest_obstacle([ob], 5.0, conv, P) is ob
+
+
+def test_an_overlapping_moving_obstacle_is_followed_not_stopped(conv):
+    """Audit HIGH 2: the car is inside a moving obstacle's footprint. The raw gap was negative, and a
+    stop beside the opponent. The gap is clamped and an overlap is a follow."""
+    ob = wall_across_the_track(4.8, 6.0, is_static=False, vs=1.0)
+    m = plan_mpc(5.0, 0.0, 3.0, [ob], conv, P)
+    assert m['status'] == 'infeasible'
+    out = choose_output(m, None, None, 5.0, 3.0, conv, P)
+    assert out.source == 'follow' and out.status == FOLLOWING
+    assert out.speed_cap > 0.0 and len(out.s) == 0
+
+
+def test_a_moving_obstacle_just_ahead_inside_ttc_is_still_a_stop(conv):
+    """The overlap fix must not remove the time-to-contact stop: a car 0.5 m ahead, closing fast."""
+    ob = wall_across_the_track(5.5, 6.5, is_static=False, vs=0.0)
+    m = plan_mpc(5.0, 0.0, 6.0, [ob], conv, P)
+    out = choose_output(m, None, None, 5.0, 6.0, conv, P)
+    assert out.source == 'stop' and out.status == NO_ROOM

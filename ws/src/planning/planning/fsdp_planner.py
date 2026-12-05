@@ -50,6 +50,7 @@ class FsdpParams:
     max_steer: float = 0.4         # rad
     max_steer_rate: float = 2.0    # rad/s
     hold_age: float = 0.3          # s, longest a held MPC plan is reused
+    track_clear: float = 0.0       # m, extra clearance from each track edge (the node sets it from bound_margin)
     ttc_min: float = 1.5           # s: closing on a moving obstacle faster than this to contact stops
 
 
@@ -67,24 +68,39 @@ class Output:
 
 
 def _track_edges(conv, s, p):
-    """(lb, ub) on n at arc length s: the track edges shrunk by half a car."""
+    """(lb, ub) on n at arc length s: the track edges shrunk by half a car and track_clear."""
     hi, lo = conv.width_at(s)
-    half = p.car_width / 2.0
+    half = p.car_width / 2.0 + p.track_clear
     return np.asarray(lo, float) + half, np.asarray(hi, float) - half
 
 
+def _rel(s, ego_s, lap):
+    """Signed arc distance from ego_s to s on a closed lap, in [-lap/2, lap/2). Positive is ahead.
+
+    The lap wraps: an obstacle just past the start line is ahead of a car just before it.
+    """
+    return np.mod(np.asarray(s, float) - float(ego_s) + lap / 2.0, lap) - lap / 2.0
+
+
 def nearest_obstacle(obstacles, ego_s, conv, p):
-    """The first obstacle still ahead of the car (its far edge ahead of the rear), or None."""
-    best = None
+    """The first obstacle still ahead, or the one the car is inside, or None.
+
+    Ranked by its near edge relative to the car (signed, lap-aware). An obstacle whose far edge
+    is already behind the car's tail is dropped.
+    """
+    lap = float(conv.length)
+    best, best_rel = None, None
     for o in obstacles:
-        if o.s_end < ego_s - p.car_rear:
+        rel_start = float(_rel(o.s_start, ego_s, lap))
+        rel_end = rel_start + (float(o.s_end) - float(o.s_start))
+        if rel_end < -p.car_rear:
             continue
-        if best is None or o.s_start < best.s_start:
-            best = o
+        if best is None or rel_start < best_rel:
+            best, best_rel = o, rel_start
     return best
 
 
-def corridor(obstacle, s_k, conv, p, t=None):
+def corridor(obstacle, s_k, conv, p, t=None, ego_s=0.0):
     """Lateral bounds (lb, ub) per step s_k for one obstacle, with the side picked by room.
 
     Outside the obstacle's s-window the bounds are the track edges. Inside it the car must
@@ -95,11 +111,14 @@ def corridor(obstacle, s_k, conv, p, t=None):
     Prediction (constant velocity, moving obstacles only): at time t_k (seconds from now, one per
     step; default 0) the window moves by vs t_k along s and the edges by vd t_k across. A static
     obstacle has no shift. The side is picked from the present room, as before.
+    Arc distances are relative to ego_s and wrap on the lap, so an obstacle just past the start
+    line is ahead of a car approaching it.
     Returns (lb, ub, side) with side 'left', 'right' or None (no obstacle).
     """
     lb, ub = _track_edges(conv, s_k, p)
     if obstacle is None:
         return lb, ub, None
+    lap = float(conv.length)
     s_k = np.asarray(s_k, float)
     t = np.zeros_like(s_k) if t is None else np.asarray(t, float)
     hi_c, lo_c = conv.width_at(obstacle.s_center)
@@ -112,9 +131,10 @@ def corridor(obstacle, s_k, conv, p, t=None):
     else:
         vs = float(obstacle.vs)
         vd = float(getattr(obstacle, 'vd', 0.0))
-    s0 = float(obstacle.s_start) + vs * t
-    s1 = float(obstacle.s_end) + vs * t
-    inside = (s_k >= s0 - p.car_rear) & (s_k <= s1 + p.car_front)
+    rel_k = _rel(s_k, ego_s, lap)
+    s0 = _rel(obstacle.s_start, ego_s, lap) + vs * t
+    s1 = s0 + (float(obstacle.s_end) - float(obstacle.s_start))
+    inside = (rel_k >= s0 - p.car_rear) & (rel_k <= s1 + p.car_front)
     if side == 'left':
         lb = np.where(inside, obstacle.d_left + vd * t + clear, lb)
     else:
@@ -146,7 +166,7 @@ def plan_mpc(ego_s, ego_d, ego_v, obstacles, conv, p):
 
     obs = nearest_obstacle(obstacles, ego_s, conv, p)
     t = p.dt * np.arange(1, N + 1)
-    lb, ub, side = corridor(obs, s_ref, conv, p, t)
+    lb, ub, side = corridor(obs, s_ref, conv, p, t, ego_s=ego_s)
 
     # the car's current offset: the MPC starts from it; theta is not measured (see module doc)
     x0 = np.array([float(ego_s), float(ego_d), 0.0])
@@ -213,9 +233,11 @@ def choose_output(mpc, held, spliner, ego_s, ego_v, conv, p, age_of_held=None):
                           degraded=True)
         # a failed solve, not a proven absence of room: keep moving at the current speed
     elif obs is not None:
-        gap = float(conv.ds(ego_s, obs.s_start))
+        rel_start = float(_rel(obs.s_start, ego_s, float(conv.length)))
+        gap = max(rel_start, 0.0)                 # overlapping or just passed: gap 0, never negative
         closing = (float(ego_v) if ego_v is not None else p.v_min) - float(obs.vs)
-        if closing > 0.0 and gap / closing < p.ttc_min:
+        # overlapping (rel_start < 0) is a follow, not a stop beside the opponent
+        if rel_start > 0.0 and closing > 0.0 and gap / closing < p.ttc_min:
             return Output('stop', NO_ROOM, f'{why}: moving obstacle {gap:.1f} m ahead, time to '
                           f'contact {gap / closing:.1f} s under {p.ttc_min:.1f} s: stop',
                           EMPTY, EMPTY, EMPTY, degraded=True)

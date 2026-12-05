@@ -23,7 +23,7 @@ from rclpy.executors import ExternalShutdownException
 
 from f1t_msgs.msg import OTWpntArray, PlannerStatus
 
-from planning.fsdp_planner import FsdpParams, Output, choose_output, plan_mpc
+from planning.fsdp_planner import FsdpParams, Output, choose_output, nearest_obstacle, plan_mpc
 from planning.spliner import REGIONS, plan_inputs, trail
 from planning.spliner_node import SplinerNode
 
@@ -46,6 +46,8 @@ class FsdpNode(SplinerNode):
             max_steer=float(p('fsdp_max_steer', 0.4)),
             max_steer_rate=float(p('fsdp_max_steer_rate', 2.0)),
             hold_age=float(p('fsdp_hold_age', 0.3)),
+            # the spliner's bound_margin is the body clearance from the track edge: the same meaning here
+            track_clear=float(self.params.bound_margin),
         )
         self.held = None            # the last valid MPC output, for the hold fallback
         self.held_time = None       # node clock when it was made
@@ -82,7 +84,13 @@ class FsdpNode(SplinerNode):
     def _mpc_cycle(self):
         """Collision regions available: the Frenet MPC, with the spliner and the stop/follow rule as fallbacks."""
         now = self.now()
-        mpc = plan_mpc(self.ego_s, self.ego_d, self.ego_v, self.obstacles, self.conv, self.fsdp)
+        try:
+            mpc = plan_mpc(self.ego_s, self.ego_d, self.ego_v, self.obstacles, self.conv, self.fsdp)
+        except ValueError as exc:
+            # e.g. 1 - kappa*n <= 0 at a bound: the node must not die (local_path would go stale)
+            self.get_logger().warn(f'fsdp MPC raised, treated as a failed solve: {exc}')
+            mpc = {'status': 'failed', 'side': None, 's_ref': None,
+                   'obstacle': nearest_obstacle(self.obstacles, self.ego_s, self.conv, self.fsdp)}
         spliner = None
         if mpc['status'] != 'solved':
             spliner = self.planner.step(self.ego_s, self.ego_d, self.obstacles)

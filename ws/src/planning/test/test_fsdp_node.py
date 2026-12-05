@@ -161,3 +161,16 @@ def test_a_cold_start_with_a_moving_car_ahead_follows_it(trail_node):
     assert status.status == 'following'
     assert status.speed_cap > 0.0
     assert len(trail_node.pub.msgs[0].wpnts) == 0
+
+
+def test_an_mpc_value_error_does_not_kill_the_node(node, monkeypatch):
+    """Audit MEDIUM: plan_mpc raises ValueError (e.g. 1 - kappa*n <= 0). The node must publish a
+    fallback status and keep running, not die (local_path would go stale)."""
+    def boom(*args, **kwargs):
+        raise ValueError('1 - kappa*n must be > 0')
+    monkeypatch.setattr(fn, 'plan_mpc', boom)
+    feed(node, 5.0, 0.0, 3.0, [])
+    node.tick()                                       # must not raise
+    assert len(node.status_pub.msgs) == 1
+    status = node.status_pub.msgs[0]
+    assert status.status == 'following' and status.speed_cap > 0.0
