@@ -23,12 +23,16 @@ from rclpy.executors import ExternalShutdownException
 
 from f1t_msgs.msg import OTWpntArray, PlannerStatus
 
+from dataclasses import replace
+
 from planning.fsdp_planner import FsdpParams, Output, choose_output, nearest_obstacle, plan_mpc
 from planning.spliner import REGIONS, plan_inputs, trail
 from planning.spliner_node import SplinerNode
 
 
 class FsdpNode(SplinerNode):
+
+    LINE = 'fsdp'
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -68,6 +72,7 @@ class FsdpNode(SplinerNode):
                 self.get_logger().info('inputs fresh again, planning')
             self.last_stale = stale
         if stale:
+            self._stale_publish(stale)
             return
         if self.trailing and mode != self.last_mode:
             what = ('the collision regions' if mode == REGIONS
@@ -79,6 +84,9 @@ class FsdpNode(SplinerNode):
             out = self._mpc_cycle()
         else:
             out = self._trail_cycle(mode)
+        status, note, cap = self._guard_dropped(out.status, out.note, out.speed_cap)
+        if status != out.status:
+            out = replace(out, status=status, note=note, speed_cap=cap, degraded=True)
         self._publish(out)
 
     def _mpc_cycle(self):
@@ -129,7 +137,7 @@ class FsdpNode(SplinerNode):
         msg.last_switch_time = self.last_switch.to_msg()
         msg.side_switch = False
         msg.ot_side = out.side or ''
-        msg.ot_line = 'fsdp'
+        msg.ot_line = self.LINE
         msg.wpnts = self._waypoints(out.s, out.d, out.v)
         status = PlannerStatus(status=out.status, note=out.note, speed_cap=float(out.speed_cap))
         status.header.stamp = msg.header.stamp
@@ -137,6 +145,7 @@ class FsdpNode(SplinerNode):
         self.pub.publish(msg)
         self.status_pub.publish(status)
         self._publish_marker(msg.wpnts)
+        self._remember_follow(out.status, out.speed_cap)
 
 
 def main(args=None):

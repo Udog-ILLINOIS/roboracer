@@ -48,10 +48,13 @@ from std_msgs.msg import Bool
 from f1t_msgs.msg import ObstacleArray, OTWpntArray, PlannerStatus, Wpnt
 from planning.frenet import FrenetConverter
 from planning.frenet_guard import ego_problem
-from planning.spliner import REGIONS, Spliner, SplinerParams, plan_inputs, trail
+from planning.spliner import (FOLLOWING, REGIONS, Spliner, SplinerParams, degrade_for_dropped,
+                              degraded_follow, finite_obstacles, plan_inputs, trail)
 
 
 class SplinerNode(Node):
+
+    LINE = 'spliner'           # ot_line on the published OTWpntArray
 
     def __init__(self, **kwargs):
         super().__init__('spliner_node', **kwargs)   # kwargs: Node's, e.g. parameter_overrides (tests)
@@ -130,7 +133,10 @@ class SplinerNode(Node):
         self.last_switch = self.get_clock().now()
         self.last_note = None
         self.warned_frame = False
-        self.bad_frame = None       # the ego frame when it is not frenet/<reference>; planning stops
+        self.bad_frame = None       # the ego frame when it is not frenet/<reference>: degraded FOLLOWING
+        self.dropped_at = None      # node clock when an obstacle with non-finite fields was dropped
+        self.follow_cap = None      # speed cap of the last FOLLOWING published, and when
+        self.follow_cap_time = None
 
         self.pub = self.create_publisher(OTWpntArray, out_topic, 10)
         self.status_pub = self.create_publisher(PlannerStatus, status_topic, 10)
@@ -184,14 +190,64 @@ class SplinerNode(Node):
     def obs_cb(self, msg):
         if not self._array_fresh(msg, 'obstacle array'):
             return
-        self.obstacles = list(msg.obstacles)
+        self.obstacles = self._finite(msg.obstacles, 'obstacle')
         self.obstacles_received = self.now()
 
     def perceived_cb(self, msg):
         if not self._array_fresh(msg, 'perceived obstacles'):
             return
-        self.perceived = list(msg.obstacles)
+        self.perceived = self._finite(msg.obstacles, 'perceived obstacle')
         self.perceived_received = self.now()
+
+    def _finite(self, obstacles, what):
+        """The obstacles with finite fields. A non-finite one is dropped, warned (throttled), and recorded
+        so the next plans do not trust an empty CLEAR (degrade_for_dropped)."""
+        kept = finite_obstacles(obstacles)
+        if len(kept) != len(obstacles):
+            self.dropped_at = self.now()
+            self.get_logger().warn(f'{len(obstacles) - len(kept)} {what}(s) with non-finite fields dropped',
+                                   throttle_duration_sec=2.0)
+        return kept
+
+    def _guard_dropped(self, status, note, speed_cap):
+        """A recent drop turns an empty CLEAR into FOLLOWING at the last known cap (or stays CLEAR)."""
+        now = self.now()
+        recent = self.dropped_at is not None and now - self.dropped_at <= self.max_input_age
+        known = (self.follow_cap if self.follow_cap_time is not None
+                 and now - self.follow_cap_time <= self.max_input_age else None)
+        return degrade_for_dropped(status, note, speed_cap, recent, known)
+
+    def _remember_follow(self, status, speed_cap):
+        if status == FOLLOWING:
+            self.follow_cap = float(speed_cap)
+            self.follow_cap_time = self.now()
+
+    def _stale_publish(self, reason):
+        """Planning is withheld. A wrong-frame ego state is not a stop: the car follows at its speed (a
+        stop would starve local_path and stop pure pursuit). Other reasons publish nothing, as before."""
+        if self.bad_frame is not None:
+            self._publish_degraded(reason)
+
+    def _publish_degraded(self, reason):
+        r = degraded_follow(self.ego_v, self.params.follow_min_speed, reason)
+        self._publish_empty(r.status, r.note, r.speed_cap)
+
+    def _publish_empty(self, status, note, speed_cap):
+        msg = OTWpntArray()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self.map_frame
+        msg.last_switch_time = self.last_switch.to_msg()
+        msg.side_switch = False
+        msg.ot_side = ''
+        msg.ot_line = self.LINE
+        msg.wpnts = []
+        status_msg = PlannerStatus(status=status, note=note, speed_cap=float(speed_cap))
+        status_msg.header.stamp = msg.header.stamp
+        status_msg.header.frame_id = self.map_frame
+        self.pub.publish(msg)
+        self.status_pub.publish(status_msg)
+        self._publish_marker([])
+        self._remember_follow(status, speed_cap)
 
     def force_cb(self, msg):
         self.force = bool(msg.data)
@@ -212,6 +268,7 @@ class SplinerNode(Node):
                 self.get_logger().info('inputs fresh again, planning')
             self.last_stale = stale
         if stale:
+            self._stale_publish(stale)
             return
 
         if self.trailing and mode != self.last_mode:
@@ -229,6 +286,7 @@ class SplinerNode(Node):
                            ego_v=self.ego_v)
             self.committed_on_regions = False
         s, d, v, side, note = result.s, result.d, result.v, result.side, result.note
+        status, note, speed_cap = self._guard_dropped(result.status, note, float(result.speed_cap))
         if result.released:
             self.get_logger().warn(f'evasion released: {result.released}; now {result.status}')
         if result.replanned:
@@ -246,20 +304,21 @@ class SplinerNode(Node):
 
         msg = OTWpntArray()
         msg.header.stamp = self.get_clock().now().to_msg()
-        status = PlannerStatus(status=result.status, note=note, speed_cap=float(result.speed_cap))
-        status.header.stamp = msg.header.stamp
-        status.header.frame_id = self.map_frame
+        status_msg = PlannerStatus(status=status, note=note, speed_cap=speed_cap)
+        status_msg.header.stamp = msg.header.stamp
+        status_msg.header.frame_id = self.map_frame
         msg.header.frame_id = self.map_frame
         msg.last_switch_time = self.last_switch.to_msg()
         msg.side_switch = switched
         msg.ot_side = side or ''
-        msg.ot_line = 'spliner'
+        msg.ot_line = self.LINE
         msg.wpnts = self._waypoints(s, d, v)
         # An empty array published every cycle is the planner saying "no overtake",
         # which a consumer must be able to tell from the planner having died.
         self.pub.publish(msg)
-        self.status_pub.publish(status)
+        self.status_pub.publish(status_msg)
         self._publish_marker(msg.wpnts)
+        self._remember_follow(status, speed_cap)
 
     def _waypoints(self, s, d, v):
         if len(s) == 0:

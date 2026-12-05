@@ -577,14 +577,44 @@ def _follow(nearest, gap, trail_gap, params, reason, ego_v):
                                  f'ahead at {cap:.1f} m/s', obstacle=nearest, speed_cap=cap)
 
 
+_FINITE_FIELDS = ('s_start', 's_end', 'd_left', 'd_right', 'd_center', 'vs', 'vd')
+
+
+def _finite(o):
+    # a field the caller's object lacks reads as 0.0 (test stand-ins carry no vs/vd); the message has all
+    return all(math.isfinite(float(getattr(o, name, 0.0))) for name in _FINITE_FIELDS)
+
+
 def non_finite(obstacles):
-    """True when any obstacle has a non-finite extent. Its comparisons are all False, so it would be
-    dropped silently and the planner would say CLEAR: the caller refuses instead (NO_ROOM)."""
-    for o in obstacles:
-        for name in ('s_start', 's_end', 'd_left', 'd_right'):
-            if not math.isfinite(float(getattr(o, name))):
-                return True
-    return False
+    """True when any obstacle has a non-finite field the planner reads."""
+    return not all(_finite(o) for o in obstacles)
+
+
+def finite_obstacles(obstacles):
+    """The obstacles with every field the planner reads finite. A non-finite one is dropped: its
+    comparisons would all be False, so it would vanish silently. The caller warns, and the status
+    rules in degrade_for_dropped() stop a CLEAR plan from being trusted (never a NO_ROOM stop)."""
+    return [o for o in obstacles if _finite(o)]
+
+
+def degrade_for_dropped(status, note, speed_cap, dropped_recent, known_cap):
+    """A non-finite obstacle was dropped recently, so an empty CLEAR plan is not trusted. Then FOLLOWING
+    at the last known speed cap if there is one, else CLEAR (the spliner's own note says why). Only a
+    CLEAR plan is changed: an evasion or a follow already planned keeps its own verdict."""
+    if not dropped_recent or status != CLEAR:
+        return status, note, speed_cap
+    if known_cap is None:
+        return status, note + '; an obstacle with non-finite extents was dropped, no speed cap known', speed_cap
+    return (FOLLOWING, note + f'; an obstacle with non-finite extents was dropped: following at the '
+                              f'last known speed cap {known_cap:.1f} m/s', float(known_cap))
+
+
+def degraded_follow(ego_v, follow_min_speed, reason):
+    """The ego state cannot be planned from (wrong frame): FOLLOWING with an empty trajectory, at the
+    car's own speed (never zero). A stop here would be a phantom stop: local_path would go stale."""
+    v = float(ego_v) if ego_v is not None and math.isfinite(float(ego_v)) else 0.0
+    cap = max(v, float(follow_min_speed))
+    return PlanResult(FOLLOWING, f'degraded: {reason}; following at {cap:.1f} m/s', speed_cap=cap)
 
 
 def trail(result, ego_s, perceived, conv, params, trail_gap, reason, ego_v=None):
@@ -600,8 +630,7 @@ def trail(result, ego_s, perceived, conv, params, trail_gap, reason, ego_v=None)
     """
     # Unlike obstacles_ahead, a moving obstacle counts until it is wholly behind the
     # car's tail: one alongside is still in the way.
-    if non_finite(perceived):
-        return PlanResult(NO_ROOM, 'trailing: an obstacle has non-finite extents: refused, not dropped')
+    perceived = finite_obstacles(perceived)
     tail = ego_s - params.car_rear
     moving = sorted((o for o in perceived
                      if not o.is_static and abs(o.d_center) <= params.on_line_threshold
@@ -779,8 +808,7 @@ class Spliner:
                           v=result.v, committed=True, replanned=True, tier=result.tier)
 
     def step(self, ego_s, ego_d, obstacles):
-        if non_finite(obstacles):
-            return PlanResult(NO_ROOM, 'an obstacle has non-finite extents: refused, not dropped')
+        obstacles = finite_obstacles(obstacles)
         released = None
         if self.committed is not None:
             released = self.release_reason(ego_s, ego_d, obstacles)
