@@ -83,6 +83,7 @@ class SplinerNode(Node):
             self.conv = FrenetConverter.from_centerline(
                 os.path.join(track_dir, 'centerline.csv'))
 
+        _dflt = SplinerParams()
         self.params = SplinerParams(
             lookahead=float(p('lookahead', 10.0)),
             on_line_threshold=float(p('on_line_threshold', 1.0)),
@@ -100,6 +101,13 @@ class SplinerNode(Node):
             resolution=float(p('resolution', 0.10)),
             switch_hysteresis=float(p('switch_hysteresis', 0.25)),
             rejoin_threshold=float(p('rejoin_threshold', 0.10)),
+            # declared here so tuning them is not silently ignored (audit item 10)
+            reduced_bound_margin=float(p('reduced_bound_margin', _dflt.reduced_bound_margin)),
+            reduced_evasion_dist=float(p('reduced_evasion_dist', _dflt.reduced_evasion_dist)),
+            follow_gain=float(p('follow_gain', _dflt.follow_gain)),
+            follow_min_speed=float(p('follow_min_speed', _dflt.follow_min_speed)),
+            follow_creep_speed=float(p('follow_creep_speed', _dflt.follow_creep_speed)),
+            ttc_min=float(p('ttc_min', _dflt.ttc_min)),
         )
 
         self.ego_s = None
@@ -122,6 +130,7 @@ class SplinerNode(Node):
         self.last_switch = self.get_clock().now()
         self.last_note = None
         self.warned_frame = False
+        self.bad_frame = None       # the ego frame when it is not frenet/<reference>; planning stops
 
         self.pub = self.create_publisher(OTWpntArray, out_topic, 10)
         self.status_pub = self.create_publisher(PlannerStatus, status_topic, 10)
@@ -141,7 +150,10 @@ class SplinerNode(Node):
         return self.get_clock().now().nanoseconds * 1e-9
 
     def ego_gate(self):
-        """Why the ego state cannot be planned from (non-finite, stale by its stamp, or missing), or None."""
+        """Why the ego state cannot be planned from (non-finite, stale by its stamp, missing, or in the
+        wrong frame), or None."""
+        if self.bad_frame is not None:
+            return f'ego state is in {self.bad_frame}, not frenet/{self.reference}: not planning'
         s, d, stamp = self.ego if self.ego is not None else (float('nan'), float('nan'), None)
         return ego_problem(s, d, stamp, self.now(), self.max_ego_age)
 
@@ -152,18 +164,32 @@ class SplinerNode(Node):
         self.ego_v = float(msg.twist.twist.linear.x)
         self.ego = (self.ego_s, self.ego_d, msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
         expect = f'frenet/{self.reference}'
-        if msg.header.frame_id and msg.header.frame_id != expect and not self.warned_frame:
+        self.bad_frame = msg.header.frame_id if (msg.header.frame_id and msg.header.frame_id != expect) else None
+        if self.bad_frame is not None and not self.warned_frame:
             self.warned_frame = True
             self.get_logger().error(
                 f'ego state is measured against {msg.header.frame_id}, this node uses '
                 f'{expect}. Every overtake will pick the wrong side. Fix the reference '
                 f'parameter before trusting anything.')
 
+    def _array_fresh(self, msg, what):
+        """False for an array whose own stamp is older than max_input_age: it must not refresh the gate.
+        An unstamped array (stamp 0, e.g. a test or a source that does not stamp) is taken on arrival."""
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if stamp > 0.0 and self.now() - stamp > self.max_input_age:
+            self.get_logger().warn(f'{what} stamped {self.now() - stamp:.2f} s ago: not used', throttle_duration_sec=2.0)
+            return False
+        return True
+
     def obs_cb(self, msg):
+        if not self._array_fresh(msg, 'obstacle array'):
+            return
         self.obstacles = list(msg.obstacles)
         self.obstacles_received = self.now()
 
     def perceived_cb(self, msg):
+        if not self._array_fresh(msg, 'perceived obstacles'):
+            return
         self.perceived = list(msg.obstacles)
         self.perceived_received = self.now()
 

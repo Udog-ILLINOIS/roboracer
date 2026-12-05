@@ -98,3 +98,41 @@ def test_stale_ego_skips_the_cycle_and_recovers(node):
 def test_no_ego_state_yet_plans_nothing(node):
     node.tick()
     assert node.plan_calls == []
+
+
+def stamped_array(node, age):
+    """An ObstacleArray stamped `age` seconds before the node's clock (audit item 6)."""
+    arr = ObstacleArray()
+    now = node.get_clock().now().nanoseconds * 1e-9 - age
+    arr.header.stamp.sec = int(now)
+    arr.header.stamp.nanosec = int((now - int(now)) * 1e9)
+    return arr
+
+
+def test_a_delayed_obstacle_array_does_not_refresh_the_gate(node):
+    """Audit item 6: an array stamped 5 s ago is not used, so it cannot keep the planner alive."""
+    before = node.obstacles
+    node.obs_cb(stamped_array(node, age=5.0))
+    assert node.obstacles is before                    # not replaced by the delayed array
+
+
+def test_an_ego_state_in_the_wrong_frame_stops_planning(node):
+    """Audit item 7: a frame mismatch is a stale reason, not a log line. Planning stops."""
+    m = ego_msg(node, 1.0, 0.1, age=0.0)
+    m.header.frame_id = 'cartesian/map'
+    node.ego_cb(m)
+    node.tick()
+    assert node.plan_calls == []
+    assert 'not frenet' in node.last_stale
+
+
+def test_the_tuning_parameters_are_declared(node):
+    """Audit item 10: the follow and reduced-tier parameters are ROS parameters, so tuning them works."""
+    from planning.spliner import SplinerParams
+    d = SplinerParams()
+    for name, value in [('ttc_min', d.ttc_min), ('follow_gain', d.follow_gain),
+                        ('follow_min_speed', d.follow_min_speed),
+                        ('follow_creep_speed', d.follow_creep_speed),
+                        ('reduced_bound_margin', d.reduced_bound_margin),
+                        ('reduced_evasion_dist', d.reduced_evasion_dist)]:
+        assert node.get_parameter(name).value == pytest.approx(value)

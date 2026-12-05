@@ -114,6 +114,8 @@ status, never on len(s). collision_free is True only for CLEAR and EVADING.
 import dataclasses
 from dataclasses import dataclass, field
 
+import math
+
 import numpy as np
 
 LEFT, RIGHT = 'left', 'right'
@@ -374,10 +376,8 @@ def build_rejoin(ego_s, ego_d, conv, params):
     u = np.linspace(0.0, u_end, n)
     d = ego_d * (1.0 - smoothstep(u / u_end))
     s = np.mod(ego_s + u, conv.length)
-    hi, lo = conv.width_at(s)
-    half = params.car_width / 2.0
-    d = np.clip(d, np.asarray(lo) + half + params.bound_margin,
-                np.asarray(hi) - half - params.bound_margin)
+    # Not clamped to the track: a rejoin path that does not keep the body clear is refused by
+    # _rejoin (body_fits), the same rule as every other path.
     v = np.asarray(conv.speed_at(s), dtype=float) * params.speed_scale
     return s, d, v
 
@@ -577,6 +577,16 @@ def _follow(nearest, gap, trail_gap, params, reason, ego_v):
                                  f'ahead at {cap:.1f} m/s', obstacle=nearest, speed_cap=cap)
 
 
+def non_finite(obstacles):
+    """True when any obstacle has a non-finite extent. Its comparisons are all False, so it would be
+    dropped silently and the planner would say CLEAR: the caller refuses instead (NO_ROOM)."""
+    for o in obstacles:
+        for name in ('s_start', 's_end', 'd_left', 'd_right'):
+            if not math.isfinite(float(getattr(o, name))):
+                return True
+    return False
+
+
 def trail(result, ego_s, perceived, conv, params, trail_gap, reason, ego_v=None):
     """Trailing's verdict on result, a plan made on the static perceived obstacles only.
 
@@ -590,6 +600,8 @@ def trail(result, ego_s, perceived, conv, params, trail_gap, reason, ego_v=None)
     """
     # Unlike obstacles_ahead, a moving obstacle counts until it is wholly behind the
     # car's tail: one alongside is still in the way.
+    if non_finite(perceived):
+        return PlanResult(NO_ROOM, 'trailing: an obstacle has non-finite extents: refused, not dropped')
     tail = ego_s - params.car_rear
     moving = sorted((o for o in perceived
                      if not o.is_static and abs(o.d_center) <= params.on_line_threshold
@@ -767,6 +779,8 @@ class Spliner:
                           v=result.v, committed=True, replanned=True, tier=result.tier)
 
     def step(self, ego_s, ego_d, obstacles):
+        if non_finite(obstacles):
+            return PlanResult(NO_ROOM, 'an obstacle has non-finite extents: refused, not dropped')
         released = None
         if self.committed is not None:
             released = self.release_reason(ego_s, ego_d, obstacles)
@@ -800,6 +814,9 @@ class Spliner:
     def _rejoin(self, ego_s, ego_d, obstacles, released):
         """The REJOIN path from where the car is, or a refusal if something is on it."""
         s, d, v = build_rejoin(ego_s, ego_d, self.conv, self.params)
+        if not body_fits(s, d, self.conv, self.params):
+            return PlanResult(NO_ROOM, 'trailing: the way back to the raceline does not fit the track',
+                              released=released)
         if not path_clear(s, d, obstacles, self.conv, self.params):
             return PlanResult(NO_ROOM, 'trailing: the way back to the raceline is blocked',
                               released=released)
