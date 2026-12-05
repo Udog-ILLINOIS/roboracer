@@ -180,7 +180,8 @@ def test_a_moving_obstacles_window_moves_with_its_speed(conv):
     assert side == 'right'
     clear_right = ob.d_right - (P.car_width / 2 + P.margin)
     assert ub[0] == pytest.approx(clear_right)    # 8.5 in the window at 0.1 s
-    assert ub[1] == pytest.approx(1.0 - P.car_width / 2)   # outside the window: the track edge
+    track_hi = float(conv.width_at(8.5)[0])
+    assert ub[1] == pytest.approx(track_hi - P.car_width / 2)   # outside the window: the track edge
     assert ub[2] == pytest.approx(clear_right)    # 10.5 in the window at 1 s (9..11.45)
 
 
