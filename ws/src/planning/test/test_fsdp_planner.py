@@ -169,3 +169,25 @@ def test_every_output_obeys_the_status_contract(conv):
         m, out = run_chain(conv, 5.0, v, obs)
         assert_contract(out)
         assert out.status in (CLEAR, EVADING, NO_ROOM, FOLLOWING)
+
+
+def test_a_moving_obstacles_window_moves_with_its_speed(conv):
+    """Constant-velocity prediction: at t the window is [s_start + vs t, s_end + vs t] (+ buffers)."""
+    ob = obstacle(8.0, 9.0, d_left=0.4, d_right=0.1, is_static=False, vs=2.0)
+    s_k = np.array([8.5, 8.5, 10.5])
+    t = np.array([0.1, 2.0, 1.0])                 # at 2 s the window is at 12 m: 8.5 is outside
+    lb, ub, side = corridor(ob, s_k, conv, P, t)
+    assert side == 'right'
+    clear_right = ob.d_right - (P.car_width / 2 + P.margin)
+    assert ub[0] == pytest.approx(clear_right)    # 8.5 in the window at 0.1 s
+    assert ub[1] == pytest.approx(1.0 - P.car_width / 2)   # outside the window: the track edge
+    assert ub[2] == pytest.approx(clear_right)    # 10.5 in the window at 1 s (9..11.45)
+
+
+def test_a_static_obstacle_has_no_shift_in_time(conv):
+    ob = obstacle(8.0, 9.0, d_left=0.4, d_right=0.1, is_static=True, vs=2.0)
+    s_k = np.array([8.5, 8.5])
+    t = np.array([0.1, 2.0])
+    lb, ub, _ = corridor(ob, s_k, conv, P, t)
+    clear_right = ob.d_right - (P.car_width / 2 + P.margin)
+    assert ub == pytest.approx([clear_right, clear_right])   # both steps inside, no drift

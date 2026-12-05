@@ -84,28 +84,41 @@ def nearest_obstacle(obstacles, ego_s, conv, p):
     return best
 
 
-def corridor(obstacle, s_k, conv, p):
+def corridor(obstacle, s_k, conv, p, t=None):
     """Lateral bounds (lb, ub) per step s_k for one obstacle, with the side picked by room.
 
     Outside the obstacle's s-window the bounds are the track edges. Inside it the car must
     pass on the side with more room at the obstacle's centre: left means n >= d_left + clearance,
     right means n <= d_right - clearance. If the obstacle covers the track, the chosen bound
     crosses the other one and the QP is infeasible (the caller falls back).
+
+    Prediction (constant velocity, moving obstacles only): at time t_k (seconds from now, one per
+    step; default 0) the window moves by vs t_k along s and the edges by vd t_k across. A static
+    obstacle has no shift. The side is picked from the present room, as before.
     Returns (lb, ub, side) with side 'left', 'right' or None (no obstacle).
     """
     lb, ub = _track_edges(conv, s_k, p)
     if obstacle is None:
         return lb, ub, None
+    s_k = np.asarray(s_k, float)
+    t = np.zeros_like(s_k) if t is None else np.asarray(t, float)
     hi_c, lo_c = conv.width_at(obstacle.s_center)
     left_room = float(hi_c) - float(obstacle.d_left)
     right_room = float(obstacle.d_right) - float(lo_c)
     clear = p.car_width / 2.0 + p.margin
     side = 'left' if left_room >= right_room else 'right'
-    inside = (s_k >= obstacle.s_start - p.car_rear) & (s_k <= obstacle.s_end + p.car_front)
-    if side == 'left':
-        lb = np.where(inside, obstacle.d_left + clear, lb)
+    if obstacle.is_static:
+        vs = vd = 0.0
     else:
-        ub = np.where(inside, obstacle.d_right - clear, ub)
+        vs = float(obstacle.vs)
+        vd = float(getattr(obstacle, 'vd', 0.0))
+    s0 = float(obstacle.s_start) + vs * t
+    s1 = float(obstacle.s_end) + vs * t
+    inside = (s_k >= s0 - p.car_rear) & (s_k <= s1 + p.car_front)
+    if side == 'left':
+        lb = np.where(inside, obstacle.d_left + vd * t + clear, lb)
+    else:
+        ub = np.where(inside, obstacle.d_right + vd * t - clear, ub)
     return lb, ub, side
 
 
@@ -132,7 +145,8 @@ def plan_mpc(ego_s, ego_d, ego_v, obstacles, conv, p):
     kappa = np.asarray(conv.curvature_at(s_lin), float)
 
     obs = nearest_obstacle(obstacles, ego_s, conv, p)
-    lb, ub, side = corridor(obs, s_ref, conv, p)
+    t = p.dt * np.arange(1, N + 1)
+    lb, ub, side = corridor(obs, s_ref, conv, p, t)
 
     # the car's current offset: the MPC starts from it; theta is not measured (see module doc)
     x0 = np.array([float(ego_s), float(ego_d), 0.0])
