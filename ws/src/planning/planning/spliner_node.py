@@ -222,12 +222,6 @@ class SplinerNode(Node):
             self.follow_cap = float(speed_cap)
             self.follow_cap_time = self.now()
 
-    def _stale_publish(self, reason):
-        """Planning is withheld. A wrong-frame ego state is not a stop: the car follows at its speed (a
-        stop would starve local_path and stop pure pursuit). Other reasons publish nothing, as before."""
-        if self.bad_frame is not None:
-            self._publish_degraded(reason)
-
     def _publish_degraded(self, reason):
         r = degraded_follow(self.ego_v, self.params.follow_min_speed, reason)
         self._publish_empty(r.status, r.note, r.speed_cap)
@@ -268,7 +262,11 @@ class SplinerNode(Node):
                 self.get_logger().info('inputs fresh again, planning')
             self.last_stale = stale
         if stale:
-            self._stale_publish(stale)
+            # An ego state that cannot be planned from (wrong frame, stale, missing, non-finite) is not a
+            # stop: a stop here would starve local_path. The car follows at its speed; if localization
+            # is really lost, pure pursuit's own pose check stops it. Other stale inputs publish nothing.
+            if ego_reason is not None:
+                self._publish_degraded(stale)
             return
 
         if self.trailing and mode != self.last_mode:

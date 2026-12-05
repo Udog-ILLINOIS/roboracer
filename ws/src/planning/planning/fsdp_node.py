@@ -72,7 +72,8 @@ class FsdpNode(SplinerNode):
                 self.get_logger().info('inputs fresh again, planning')
             self.last_stale = stale
         if stale:
-            self._stale_publish(stale)
+            if ego_reason is not None:          # see SplinerNode.tick: an ego-caused stale is a follow
+                self._publish_degraded(stale)
             return
         if self.trailing and mode != self.last_mode:
             what = ('the collision regions' if mode == REGIONS

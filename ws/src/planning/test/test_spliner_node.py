@@ -78,26 +78,45 @@ def test_fresh_finite_ego_is_planned_from(node):
 
 
 def test_non_finite_ego_is_withheld(node):
+    record_publishes(node)
     node.ego_cb(ego_msg(node, float('nan'), 0.0, age=0.0))
     node.tick()
     assert node.plan_calls == []
+    assert node.last_status.status == 'following'     # degraded: a follow, not a stop (audit item 7)
     node.ego_cb(ego_msg(node, 1.0, float('inf'), age=0.0))
     node.tick()
     assert node.plan_calls == []
+    assert node.last_status.status == 'following'
 
 
 def test_stale_ego_skips_the_cycle_and_recovers(node):
+    record_publishes(node)
     node.ego_cb(ego_msg(node, 1.0, 0.1, age=1.0))   # 1 s old, limit 0.2 s
     node.tick()
     assert node.plan_calls == []
+    assert node.last_status.status == 'following'   # a degraded follow, not a stop (manager, item 7)
+    assert len(node.published[-1].wpnts) == 0
     node.ego_cb(ego_msg(node, 1.0, 0.1, age=0.0))   # a fresh one plans again
     node.tick()
     assert len(node.plan_calls) == 1
 
 
 def test_no_ego_state_yet_plans_nothing(node):
+    record_publishes(node)
     node.tick()
     assert node.plan_calls == []
+    assert node.last_status.status == 'following'   # missing ego: degraded follow at the floor speed
+    assert len(node.published[-1].wpnts) == 0
+
+
+def test_a_stale_obstacle_array_with_a_fresh_ego_still_publishes_nothing(node):
+    """Only an ego-caused stale is degraded to a follow: the other inputs stay silent, as before."""
+    record_publishes(node)
+    node.ego_cb(ego_msg(node, 1.0, 0.1, age=0.0))
+    node.obstacles_received = node.now() - 10.0      # the obstacle array is 10 s old
+    node.tick()
+    assert node.plan_calls == []
+    assert node.published == []
 
 
 def stamped_array(node, age):
