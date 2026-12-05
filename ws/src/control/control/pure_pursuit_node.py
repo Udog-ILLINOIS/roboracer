@@ -68,6 +68,7 @@ from perception.tracks import track_dir
 from planning.raceline import read_provenance
 
 from control.lookahead import curvature_cap, lookahead
+from control.pose_timing import pose_timing_report
 from control.speed_cap import capped_speed
 
 # raceline.csv columns: s_m; x_m; y_m; psi_rad; kappa_radpm; vx_mps; ax_mps2
@@ -130,6 +131,7 @@ class PurePursuit(Node):
         self.closest = None
         self.path_xy, self.path_stamp, self.path_valid = None, 0.0, False
         self.speed_cap = 0.0                              # m/s, /local_path/speed_cap; 0 = none
+        self.last_pose_recv = None                        # s, receive time of the last pose (diagnostic)
         self.last_pose = None      # s, clock time of the last pose that got a command
         self.get_logger().info(f'Loaded {path}: {len(self.waypoints)} points; lookahead '
                                f'{self.lookahead_time} s x speed, {self.lookahead_min}-{self.lookahead_distance} m'
@@ -229,6 +231,12 @@ class PurePursuit(Node):
 
     def pose_callback(self, msg: PoseStamped):
         self.last_pose = self.now()
+        # Diagnostic (control/pose_timing.py): log a late or gapped pose with its numbers.
+        stamp_s = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        report = pose_timing_report(self.last_pose, stamp_s, self.last_pose_recv)
+        self.last_pose_recv = self.last_pose
+        if report is not None:
+            self.get_logger().warning(report)
         x, y = msg.pose.position.x, msg.pose.position.y
         q = np.array([msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w])
         norm = np.linalg.norm(q)
