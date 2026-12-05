@@ -135,6 +135,7 @@ class PurePursuit(Node):
         self.speed_cap = 0.0                              # m/s, /local_path/speed_cap; 0 = none
         self.last_cmd_speed, self.last_cmd_steer, self.last_cmd_t = 0.0, 0.0, None  # for the stop ramp
         self.last_pose_recv = None                        # s, receive time of the last pose (diagnostic)
+        self.get_logger().info('pose timing: armed (warns when a pose is >0.2 s old on arrival or >0.2 s after the last)')
         self.last_pose = None      # s, clock time of the last pose that got a command
         self.get_logger().info(f'Loaded {path}: {len(self.waypoints)} points; lookahead '
                                f'{self.lookahead_time} s x speed, {self.lookahead_min}-{self.lookahead_distance} m'
