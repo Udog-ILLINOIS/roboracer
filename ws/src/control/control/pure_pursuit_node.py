@@ -27,7 +27,8 @@ older than max_pose_age s, or more than max_offset m from the raceline gets a st
 instead; driving resumes on the next good pose. A closest point heading more than 90 deg from the car
 (after a spin, a flipped pose, a teleport) forces the whole-line search; with no point within
 flip_reacquire_distance heading along the car, it stops. With no pose for max_pose_age s (localization
-withheld or lost) a timer sends stops at 20 Hz for stop_burst s, and Ctrl-C sends them for 0.5 s: the
+withheld or lost) a timer sends stops at 20 Hz for stop_burst s, and Ctrl-C brakes at 20 Hz until the car
+stands (at most 3 s): the
 adapter's speed ramp only brakes on a steady stream of stops, a lone one after a pause restarts it near
 the measured speed (close to cruise throttle).
 
@@ -42,7 +43,8 @@ avoid: steer on /local_path (planning's obstacle_spliner_node: the raceline's po
 around an obstacle, one per raceline point) instead of the raceline; speeds stay the raceline's. No
 path yet, a path older than max_path_age s, one of another length, or /local_path/valid false (no
 collision-free path) gets a stop command. While /local_path/speed_cap is positive (following a moving
-obstacle), the speed is capped to it; 0 means no cap.
+obstacle), the speed is capped to it; 0 means no cap. A cap older than max_path_age s expires (no cap);
+a non-finite cap is refused and the last valid one holds until it expires.
 
 Which line it drives: on start it logs the raceline's provenance (build_raceline's '# raceline:' header
 line: method, solver, fallbacks) and WARNs unless it is a clean TUM mintime line, also when the
@@ -69,8 +71,8 @@ from planning.raceline import read_provenance
 
 from control.lookahead import curvature_cap, lookahead
 from control.pose_timing import pose_timing_report
-from control.stop_ramp import ramp_stop
-from control.speed_cap import capped_speed
+from control.stop_ramp import ramp_stop, stop_ticks
+from control.speed_cap import SpeedCapLatch, capped_speed
 
 # raceline.csv columns: s_m; x_m; y_m; psi_rad; kappa_radpm; vx_mps; ax_mps2
 X, Y, VX = 1, 2, 5
@@ -132,7 +134,7 @@ class PurePursuit(Node):
                     if adaptive else np.full(len(self.xy), np.inf))
         self.closest = None
         self.path_xy, self.path_stamp, self.path_valid = None, 0.0, False
-        self.speed_cap = 0.0                              # m/s, /local_path/speed_cap; 0 = none
+        self.speed_cap = SpeedCapLatch(self.max_path_age)  # m/s, /local_path/speed_cap; expires, 0 = none
         self.last_cmd_speed, self.last_cmd_steer, self.last_cmd_t = 0.0, 0.0, None  # for the stop ramp
         self.last_pose_recv = None                        # s, receive time of the last pose (diagnostic)
         self.get_logger().info('pose timing: armed (warns when a pose is >0.2 s old on arrival or >0.2 s after the last)')
@@ -195,7 +197,9 @@ class PurePursuit(Node):
         self.path_valid = msg.data
 
     def speed_cap_callback(self, msg: Float64):
-        self.speed_cap = float(msg.data)     # m/s while following a moving obstacle; 0 = none
+        if not self.speed_cap.update(float(msg.data), self.now()):
+            self.get_logger().warning(f'/local_path/speed_cap {msg.data}: not finite, the last valid cap holds',
+                                      throttle_duration_sec=1.0)
 
     def drive_speed(self, i):
         v = max(self.waypoints[i, VX] * self.speed_scale, 0.0)   # never reverse
@@ -317,7 +321,7 @@ class PurePursuit(Node):
 
         speed = self.drive_speed(target)
         if self.avoid:
-            speed = capped_speed(speed, self.speed_cap)
+            speed = capped_speed(speed, self.speed_cap.current(self.now()))
         steering = float(np.clip(steering, -self.max_steering_angle, self.max_steering_angle))
         if self.max_lateral_accel > 0 and np.isfinite(steering):
             tan = abs(np.tan(steering))
@@ -355,7 +359,8 @@ def main():
             rclpy.spin_once(node, timeout_sec=0.1)
     except KeyboardInterrupt:
         pass
-    for _ in range(10):   # always leave the car stopped: 0.5 s of 20 Hz stops, so the adapter brakes
+    # always leave the car stopped: brake at max_brake_decel until it stands (20 Hz, at most 3 s)
+    for _ in range(stop_ticks(node.last_cmd_speed, node.max_brake_decel, 0.05, 3.0)):
         node.stop('shutting down')
         time.sleep(0.05)
     node.destroy_node()
