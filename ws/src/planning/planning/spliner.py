@@ -600,6 +600,13 @@ def trail(result, ego_s, perceived, conv, params, trail_gap, reason, ego_v=None)
         return result
     nearest = moving[0]
     gap = float(conv.ds(ego_s + params.car_front, nearest.s_start))
+    # A refusal (NO_ROOM: sides do not fit, no feasible side) round a MOVING obstacle is a follow,
+    # wherever the obstacle is in the lookahead. Only a static obstacle, or a time to contact under
+    # ttc_min (inside _follow), stops the car. Porto run 33f0f25: 11 such stops at 986-998 s, each
+    # with the car 2 moving at 0.8-1.7 m/s and 2.7-7.5 m ahead, beyond trail_gap, so the old gate
+    # (gap < trail_gap) let them through as zero-speed stops.
+    if result.status == NO_ROOM and result.obstacle is not None and not result.obstacle.is_static:
+        return _follow(nearest, gap, trail_gap, params, reason, ego_v)
     # TOO_CLOSE behind a MOVING obstacle is a follow, not a stop: the apex is out of reach only
     # because the car is behind a car that is itself moving, so the car keeps the gap and the
     # evasion is retried each cycle. A static obstacle, or a time to contact under ttc_min

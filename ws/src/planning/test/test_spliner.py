@@ -1059,3 +1059,20 @@ def test_the_evasion_path_is_not_clamped_into_the_track(porto):
     assert built is not None
     s, d, _ = built
     assert body_fits(s, d, porto, reduced_params(p))          # fits by its own check, not a clamp
+
+
+def test_a_refusal_round_a_moving_car_beyond_the_trail_gap_is_followed_not_stopped(track, params):
+    """Porto 33f0f25, 986-998 s: NO_ROOM ("body does not fit") with car 2 MOVING 3-7 m ahead, beyond
+    trail_gap. The refusal must be a follow (cap > 0), not a zero-speed stop."""
+    opp = moving(5.0, vs=1.0)                         # nose 4.5 m behind its near edge: beyond 2.0 m
+    refusal = PlanResult(NO_ROOM, 'trailing: the body does not fit the right side of the track',
+                         obstacle=opp)
+    r = trail(refusal, 0.0, [opp], track, params, 2.0, TRAIL_COLD)
+    assert r.status == FOLLOWING and r.collision_free and r.speed_cap > 0.0
+
+
+def test_a_refusal_round_a_static_obstacle_still_stops_with_a_moving_car_ahead(track, params):
+    cone = FakeObs(6.0, d_center=-0.5)
+    refusal = PlanResult(NO_ROOM, 'trailing: no feasible side', obstacle=cone)
+    r = trail(refusal, 0.0, [moving(5.0, vs=1.0)], track, params, 2.0, TRAIL_COLD)
+    assert r.status == NO_ROOM and not r.collision_free

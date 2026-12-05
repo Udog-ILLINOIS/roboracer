@@ -216,13 +216,15 @@ class PurePursuit(Node):
     def stop(self, reason, hard=False):
         """Stop as a ramp: speed falls at max_brake_decel from the last command, steering is held
         (stop_ramp.py). hard=True is an immediate zero, for a non-finite command only."""
-        self.get_logger().warning(f'Stopping: {reason}', throttle_duration_sec=1.0)
         now = self.now()
         if hard or self.last_cmd_t is None:
             speed, steer = 0.0, 0.0
         else:
             speed, steer = ramp_stop(self.last_cmd_speed, self.last_cmd_steer, now - self.last_cmd_t,
                                      self.max_brake_decel)
+        # the commanded speed and steering, so a run shows each stop's ramp (throttled, 1 Hz)
+        self.get_logger().warning(f'Stopping: {reason}; commanded speed {speed:.2f} m/s, steering '
+                                  f'{np.degrees(steer):+.1f} deg', throttle_duration_sec=1.0)
         drive = AckermannDriveStamped()
         drive.header.stamp = self.get_clock().now().to_msg()
         drive.header.frame_id = 'base_link'
