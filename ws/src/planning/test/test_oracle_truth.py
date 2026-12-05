@@ -218,3 +218,44 @@ def test_the_poller_counts_polls_and_names_the_last_error():
     poller.poll_once(1.1)
     assert poller.polls == 2 and poller.errors == 1
     assert 'TimeoutError' in poller.last_error and 'timed out' in poller.last_error
+
+
+# ------------------------------------------------------------------ ghost: no physical cars
+
+def _reply(ghost, x=1.0):
+    import json as _json
+    return _json.dumps({'ok': True, 'ghost': ghost, 'cars': [
+        {'car': 2, 'x': x, 'y': 0.5, 'yaw': 0.1}]})
+
+
+def test_parse_ghost_reads_the_top_level_flag_and_defaults_to_false():
+    from planning.oracle_truth import parse_ghost
+    assert parse_ghost(_reply(True)) is True
+    assert parse_ghost(_reply(False)) is False
+    assert parse_ghost('{"ok": true, "cars": []}') is False
+
+
+def test_a_ghost_reply_keeps_no_sample_so_nothing_is_published():
+    from planning.oracle_truth import CtlPoller
+    poller = CtlPoller('h', 1, car=2, fetch=lambda *a: _reply(True))
+    assert poller.poll_once(10.0) is True
+    assert poller.ghost is True
+    assert poller.fresh(10.0, 0.2) is None
+
+
+def test_a_non_ghost_reply_keeps_the_sample():
+    from planning.oracle_truth import CtlPoller
+    poller = CtlPoller('h', 1, car=2, fetch=lambda *a: _reply(False, x=2.0))
+    poller.poll_once(10.0)
+    assert poller.ghost is False
+    assert poller.fresh(10.0, 0.2) == (10.0, 2.0, 0.5, 0.1)
+
+
+def test_a_ghost_after_a_real_pose_drops_the_old_sample():
+    from planning.oracle_truth import CtlPoller
+    replies = iter([_reply(False), _reply(True)])
+    poller = CtlPoller('h', 1, car=2, fetch=lambda *a: next(replies))
+    poller.poll_once(10.0)
+    assert poller.fresh(10.0, 0.2) is not None
+    poller.poll_once(10.05)
+    assert poller.fresh(10.05, 0.2) is None

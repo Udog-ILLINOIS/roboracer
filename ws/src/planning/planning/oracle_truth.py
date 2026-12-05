@@ -36,6 +36,13 @@ def parse_cars_reply(line, car=2):
     raise ValueError(f'car {car} not in ctl cars reply')
 
 
+def parse_ghost(line):
+    """The top-level "ghost" flag of a `cars` reply. True: the other cars are not physically there
+    (no contact, invisible to lidars), so the oracle must publish none. Absent means False."""
+    obj = json.loads(line)
+    return obj.get('ghost') is True
+
+
 def fetch_cars_line(host, port, timeout=0.1):
     """Send `cars` to the control port and read one JSON line back. Raises on timeout or EOF."""
     with socket.create_connection((host, port), timeout=timeout) as sock:
@@ -66,6 +73,7 @@ class CtlPoller:
         self._fetch = fetch
         self._lock = threading.Lock()
         self._latest = None        # (t_receipt, x, y, yaw) in the sim world frame
+        self.ghost = False         # the last reply's global ghost flag (ghost: no physical cars)
         self.errors = 0
         self.polls = 0             # every poll, ok or not
         self.last_error = ''
@@ -75,6 +83,7 @@ class CtlPoller:
         try:
             line = self._fetch(self.host, self.port, self.timeout)
             x, y, yaw = parse_cars_reply(line, self.car)
+            ghost = parse_ghost(line)
         except (OSError, ValueError) as err:
             with self._lock:
                 self.polls += 1
@@ -83,7 +92,9 @@ class CtlPoller:
             return False
         with self._lock:
             self.polls += 1
-            self._latest = (float(t), x, y, yaw)
+            self.ghost = ghost
+            # A ghost is not physically there: keep no sample, so nothing is published for it.
+            self._latest = None if ghost else (float(t), x, y, yaw)
         return True
 
     def fresh(self, now, max_age):

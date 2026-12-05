@@ -140,6 +140,8 @@ class OracleDetectorNode(Node):
 
     def _ctl_update(self, now):
         """Feed the newest ctl sample to the motion model, once; False when it is stale/absent."""
+        if self.poller.ghost:      # ghost on: the other cars are not there; publish none
+            return False
         sample = self.poller.fresh(now, self.ctl_max_age)
         if sample is None:
             return False
