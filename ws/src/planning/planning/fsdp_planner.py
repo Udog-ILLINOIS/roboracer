@@ -8,9 +8,16 @@ The chain, one cycle (choose_output):
      at most hold_age old.
   3. Otherwise: the spliner's plan for this cycle, if it is collision-free (CLEAR, EVADING,
      FOLLOWING).
-  4. Otherwise (the spliner says NO_ROOM or TOO_CLOSE, or has no plan): the raceline at the
-     speed floor v_min, status CLEAR, flagged degraded. It never commands zero speed: a stop
-     on track counts as a critical failure.
+  4. Otherwise, by what is in the way (the rule the spliner already uses):
+     - a confirmed static obstacle with no room (MPC infeasible, or the spliner says NO_ROOM or
+       TOO_CLOSE): NO_ROOM with an empty trajectory, a stop. The consumer ramps it at 4 m/s^2
+       with steering held (33f0f25).
+     - a moving obstacle: FOLLOWING at the speed cap (the obstacle's speed, never zero), unless
+       the time to contact is under ttc_min, which is a stop.
+     - a failed or unknown plan with no obstacle, or a static obstacle when the solve only
+       failed: FOLLOWING at the car's current speed (clipped to the floor and the cap).
+     A clear road is CLEAR with an empty trajectory, because local_path rejects a non-empty
+     CLEAR. The stop and follow outputs are never a non-empty trajectory with zero speed.
 
 Known limits of this first version, stated so they are not forgotten:
 - The ego heading error theta is not in the Frenet odometry, so x0 uses theta = 0.
@@ -24,7 +31,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from planning import fsdp_mpc
-from planning.spliner import CLEAR, COLLISION_FREE, EVADING
+from planning.spliner import CLEAR, COLLISION_FREE, EVADING, FOLLOWING, NO_ROOM, TOO_CLOSE
 
 
 @dataclass
@@ -43,18 +50,20 @@ class FsdpParams:
     max_steer: float = 0.4         # rad
     max_steer_rate: float = 2.0    # rad/s
     hold_age: float = 0.3          # s, longest a held MPC plan is reused
+    ttc_min: float = 1.5           # s: closing on a moving obstacle faster than this to contact stops
 
 
 @dataclass
 class Output:
-    source: str                    # 'mpc', 'hold', 'spliner' or 'raceline'
-    status: str                    # CLEAR or EVADING (or the spliner's own status)
+    source: str                    # 'mpc', 'clear', 'hold', 'spliner', 'stop' or 'follow'
+    status: str                    # CLEAR, EVADING, NO_ROOM or FOLLOWING (the spliner's contract)
     note: str
     s: np.ndarray
     d: np.ndarray
     v: np.ndarray
-    degraded: bool = False         # True when the raceline fallback is in use
+    degraded: bool = False         # True on a fallback (not the MPC plan, nor a clear road)
     side: str = None               # 'left' or 'right' when planned round an obstacle, else None
+    speed_cap: float = 0.0         # m/s while FOLLOWING; 0 = none
 
 
 def _track_edges(conv, s, p):
@@ -147,36 +156,59 @@ def _trim(s, d, v, ego_s):
     return s[keep], d[keep], v[keep]
 
 
-def choose_output(mpc, held, spliner, ego_s, p, age_of_held=None):
+EMPTY = np.empty(0)
+
+
+def choose_output(mpc, held, spliner, ego_s, ego_v, conv, p, age_of_held=None):
     """The fallback chain (see the module doc). Returns an Output.
 
-    mpc: plan_mpc's dict. held: the last valid Output of source 'mpc' or None.
-    spliner: the spliner's PlanResult for this cycle, or None if it was not asked.
-    age_of_held: seconds since the held plan was made (None if no hold).
+    The status contract (planning.local_path) decides the shape of each output:
+      CLEAR and FOLLOWING carry an empty trajectory; EVADING carries one. NO_ROOM is a stop,
+      and its empty trajectory is what pure pursuit reads as a stop (ramped, steering held).
+
+    mpc: plan_mpc's dict. held: the last valid EVADING Output or None. spliner: its PlanResult
+    for this cycle, or None if it was not asked. age_of_held: seconds since the held plan was made.
     """
+    obs = mpc['obstacle']
     if mpc['status'] == 'solved':
-        status = EVADING if mpc['obstacle'] is not None else CLEAR
-        return Output('mpc', status, f"mpc {mpc['status']}", mpc['s'], mpc['d'], mpc['v'],
-                      side=mpc['side'])
+        if obs is None:
+            return Output('clear', CLEAR, 'mpc: nothing in the way', EMPTY, EMPTY, EMPTY)
+        return Output('mpc', EVADING, 'mpc solved', mpc['s'], mpc['d'], mpc['v'], side=mpc['side'])
 
     why = f"mpc {mpc['status']}"
     if held is not None and age_of_held is not None and age_of_held <= p.hold_age:
         trimmed = _trim(held.s, held.d, held.v, ego_s)
         if trimmed is not None:
             s, d, v = trimmed
-            return Output('hold', held.status, f'{why}: holding the last plan', s, d, v,
+            return Output('hold', EVADING, f'{why}: holding the last plan', s, d, v,
                           side=held.side)
 
-    if spliner is not None and spliner.status in COLLISION_FREE and len(spliner.s):
+    if spliner is not None and spliner.status in COLLISION_FREE:
         return Output('spliner', spliner.status, f'{why}: spliner {spliner.status}',
                       np.asarray(spliner.s, float), np.asarray(spliner.d, float),
-                      np.asarray(spliner.v, float), side=spliner.side)
+                      np.asarray(spliner.v, float), side=spliner.side,
+                      speed_cap=float(spliner.speed_cap))
 
-    # last resort: the raceline at the floor speed. Degraded, but never a zero-speed plan
-    n = p.horizon
-    s = float(ego_s) + np.cumsum(np.full(n, p.v_min * p.dt))
-    d = np.zeros(n)
-    v = np.full(n, p.v_min)
-    status_note = (f"{why}; spliner {spliner.status if spliner is not None else 'not asked'}: "
-                   f"raceline at the floor speed {p.v_min:.1f} m/s")
-    return Output('raceline', CLEAR, status_note, s, d, v, degraded=True)
+    # No plan we can use. Decide stop or follow by what is in the way (never a non-empty
+    # CLEAR here: local_path would reject it, and pure pursuit would stop).
+    spliner_says = spliner.status if spliner is not None else 'not asked'
+    if obs is not None and obs.is_static:
+        if mpc['status'] == 'infeasible' or spliner_says in (NO_ROOM, TOO_CLOSE):
+            return Output('stop', NO_ROOM, f'{why}; spliner {spliner_says}: a static obstacle with '
+                          'no room: stop (the consumer ramps the stop)', EMPTY, EMPTY, EMPTY,
+                          degraded=True)
+        # a failed solve, not a proven absence of room: keep moving at the current speed
+    elif obs is not None:
+        gap = float(conv.ds(ego_s, obs.s_start))
+        closing = (float(ego_v) if ego_v is not None else p.v_min) - float(obs.vs)
+        if closing > 0.0 and gap / closing < p.ttc_min:
+            return Output('stop', NO_ROOM, f'{why}: moving obstacle {gap:.1f} m ahead, time to '
+                          f'contact {gap / closing:.1f} s under {p.ttc_min:.1f} s: stop',
+                          EMPTY, EMPTY, EMPTY, degraded=True)
+        cap = float(np.clip(max(float(obs.vs), p.v_min), p.v_min, p.v_max))
+        return Output('follow', FOLLOWING, f'{why}; moving obstacle: following at {cap:.1f} m/s',
+                      EMPTY, EMPTY, EMPTY, degraded=True, speed_cap=cap)
+
+    cap = float(np.clip(ego_v if ego_v is not None else p.v_min, p.v_min, p.v_max))
+    return Output('follow', FOLLOWING, f'{why}; spliner {spliner_says}: following the raceline at '
+                  f'{cap:.1f} m/s', EMPTY, EMPTY, EMPTY, degraded=True, speed_cap=cap)

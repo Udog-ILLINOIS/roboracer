@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 
 from planning.frenet import FrenetConverter
-from planning.fsdp_planner import FsdpParams, Output, choose_output, corridor, plan_mpc
-from planning.spliner import CLEAR, EVADING, NO_ROOM, PlanResult
+from planning.fsdp_planner import FsdpParams, choose_output, corridor, plan_mpc
+from planning.spliner import CLEAR, EVADING, FOLLOWING, NO_ROOM, PlanResult
 
 R, N = 4.0, 200
 
@@ -30,67 +30,121 @@ def conv(tmp_path_factory):
 
 
 P = FsdpParams()
+EMPTY_OK = (CLEAR, NO_ROOM, FOLLOWING)
 
 
-def obstacle(s0, s1, d_left, d_right):
+def obstacle(s0, s1, d_left, d_right, is_static=True, vs=0.0):
     return SimpleNamespace(s_start=s0, s_end=s1, s_center=(s0 + s1) / 2,
                            d_left=d_left, d_right=d_right, d_center=(d_left + d_right) / 2,
-                           is_static=True)
+                           is_static=is_static, vs=vs)
 
 
-def wall_across_the_track(s0=8.0, s1=9.0):
+def wall_across_the_track(s0=8.0, s1=9.0, is_static=True, vs=0.0):
     """Covers the whole track (edges at +-1.0): both sides blocked, so the corridor is empty."""
-    return obstacle(s0, s1, d_left=1.2, d_right=-1.2)
+    return obstacle(s0, s1, d_left=1.2, d_right=-1.2, is_static=is_static, vs=vs)
 
 
-def test_with_no_obstacle_the_mpc_plan_is_used_and_moves(conv):
-    m = plan_mpc(5.0, 0.0, 3.0, [], conv, P)
+def run_chain(conv, ego_s, ego_v, obstacles, held=None, spliner=None, age=None):
+    m = plan_mpc(ego_s, 0.0, ego_v, obstacles, conv, P)
+    return m, choose_output(m, held, spliner, ego_s, ego_v, conv, P, age)
+
+
+def assert_contract(out):
+    """planning.local_path's contract: CLEAR and FOLLOWING empty, EVADING non-empty, NO_ROOM empty."""
+    if out.status in (CLEAR, FOLLOWING, NO_ROOM):
+        assert len(out.s) == 0
+    if out.status == EVADING:
+        assert len(out.s) > 0 and np.all(out.v > 0.0)
+
+
+def test_a_clear_road_is_clear_with_an_empty_trajectory(conv):
+    m, out = run_chain(conv, 5.0, 3.0, [])
     assert m['status'] == 'solved'
-    out = choose_output(m, None, None, 5.0, P)
-    assert out.source == 'mpc' and out.status == CLEAR and not out.degraded
-    assert np.all(out.v >= P.v_min - 1e-6)
+    assert out.source == 'clear' and out.status == CLEAR and not out.degraded
+    assert_contract(out)
 
 
 def test_an_obstacle_across_the_track_makes_the_mpc_infeasible(conv):
     lb, ub, _ = corridor(wall_across_the_track(), np.array([7.0, 8.0]), conv, P)
-    assert np.any(lb > ub)                      # the unreachable lateral bound
+    assert np.any(lb > ub)
     m = plan_mpc(5.0, 0.0, 3.0, [wall_across_the_track()], conv, P)
     assert m['status'] == 'infeasible'
 
 
-def test_the_node_still_publishes_a_moving_path_when_the_mpc_is_infeasible(conv):
-    """Manager's requirement: infeasible QP -> a non-empty path with positive speed, not a stop."""
-    ego_s = 5.0
-    m = plan_mpc(ego_s, 0.0, 3.0, [wall_across_the_track()], conv, P)
+def test_a_static_obstacle_with_no_room_is_a_stop(conv):
+    """Manager's rule: confirmed static, no room -> stop (NO_ROOM, empty; the consumer ramps it)."""
+    m, out = run_chain(conv, 5.0, 3.0, [wall_across_the_track(is_static=True)])
     assert m['status'] == 'infeasible'
-    # spliner's own answer for this cycle is NO_ROOM (the stop it would normally give)
-    spliner = PlanResult(NO_ROOM, 'no room')
-    out = choose_output(m, None, spliner, ego_s, P)
-    assert out.source == 'raceline' and out.degraded
-    assert len(out.s) == P.horizon and len(out.v) == P.horizon
-    assert np.all(out.v >= P.v_min - 1e-9) and np.all(out.v > 0.0)
-    assert np.all(np.diff(out.s) > 0.0)         # ahead of the car, in order
+    assert out.source == 'stop' and out.status == NO_ROOM
+    assert len(out.s) == 0 and out.degraded
+    assert_contract(out)
+
+
+def test_a_moving_obstacle_with_no_room_is_followed_at_the_speed_cap(conv):
+    """A moving car with no room is followed, never stopped (time to contact is comfortable here)."""
+    ob = wall_across_the_track(is_static=False, vs=2.0)
+    m, out = run_chain(conv, 5.0, 3.0, [ob])
+    assert m['status'] == 'infeasible'
+    assert out.source == 'follow' and out.status == FOLLOWING
+    assert out.speed_cap >= P.v_min and out.speed_cap > 0.0
+    assert len(out.s) == 0
+    assert_contract(out)
+
+
+def test_a_moving_obstacle_inside_the_time_to_contact_is_a_stop(conv):
+    """Closing fast on a moving obstacle: time to contact under ttc_min stops the car."""
+    ob = wall_across_the_track(is_static=False, vs=0.0)
+    m, out = run_chain(conv, 5.0, 6.0, [ob])            # gap ~3 m, closing 6 m/s: 0.5 s
+    assert out.source == 'stop' and out.status == NO_ROOM
+    assert len(out.s) == 0
+
+
+def test_a_failed_solve_with_no_obstacle_follows_at_the_current_speed(conv):
+    """Degraded or unknown plan: follow at the speed cap, never a zero-speed stop."""
+    fake = {'status': 'failed', 'side': None, 'obstacle': None, 's_ref': None}
+    out = choose_output(fake, None, None, 5.0, 3.0, conv, P)
+    assert out.source == 'follow' and out.status == FOLLOWING and out.degraded
+    assert out.speed_cap == pytest.approx(3.0)
+    assert_contract(out)
+
+
+def test_a_failed_solve_with_a_static_obstacle_keeps_moving(conv):
+    """A failed solve is not proof of no room: a static obstacle then does not stop the car."""
+    fake = {'status': 'failed', 'side': None, 'obstacle': obstacle(8.0, 9.0, 0.4, 0.1), 's_ref': None}
+    out = choose_output(fake, None, None, 5.0, 3.0, conv, P)
+    assert out.status == FOLLOWING and out.speed_cap > 0.0
+
+
+def test_an_obstacle_is_planned_round_on_the_open_side(conv):
+    ob = obstacle(8.0, 9.0, d_left=0.4, d_right=0.1)
+    m = plan_mpc(5.0, 0.0, 3.0, [ob], conv, P)
+    assert m['status'] == 'solved' and m['side'] == 'right'
+    out = choose_output(m, None, None, 5.0, 3.0, conv, P)
+    assert out.source == 'mpc' and out.status == EVADING and out.side == 'right'
+    inside = (m['s_ref'] >= ob.s_start - P.car_rear) & (m['s_ref'] <= ob.s_end + P.car_front)
+    assert np.any(inside)
+    clear_right = ob.d_right - (P.car_width / 2 + P.margin)
+    assert np.all(out.d[inside] <= clear_right + 1e-4)
 
 
 def test_an_infeasible_mpc_holds_the_last_valid_plan_while_it_is_fresh(conv):
     ego_s = 5.0
-    good = plan_mpc(ego_s, 0.0, 3.0, [], conv, P)
-    held = choose_output(good, None, None, ego_s, P)
+    good = plan_mpc(ego_s, 0.0, 3.0, [obstacle(8.0, 9.0, 0.4, 0.1)], conv, P)
+    held = choose_output(good, None, None, ego_s, 3.0, conv, P)
     later = plan_mpc(ego_s + 0.2, 0.0, 3.0, [wall_across_the_track(5.0, 6.0)], conv, P)
     assert later['status'] == 'infeasible'
-    out = choose_output(later, held, None, ego_s + 0.2, P, age_of_held=0.1)
-    assert out.source == 'hold'
-    assert len(out.s) > 0 and np.all(out.v > 0.0)
-    assert np.all(out.s >= ego_s + 0.2 - 1e-9)  # trimmed to the car
+    out = choose_output(later, held, None, ego_s + 0.2, 3.0, conv, P, age_of_held=0.1)
+    assert out.source == 'hold' and out.status == EVADING
+    assert np.all(out.s >= ego_s + 0.2 - 1e-9)
 
 
 def test_a_stale_held_plan_is_not_reused(conv):
     ego_s = 5.0
-    good = plan_mpc(ego_s, 0.0, 3.0, [], conv, P)
-    held = choose_output(good, None, None, ego_s, P)
+    good = plan_mpc(ego_s, 0.0, 3.0, [obstacle(8.0, 9.0, 0.4, 0.1)], conv, P)
+    held = choose_output(good, None, None, ego_s, 3.0, conv, P)
     bad = plan_mpc(ego_s, 0.0, 3.0, [wall_across_the_track()], conv, P)
-    out = choose_output(bad, held, None, ego_s, P, age_of_held=P.hold_age + 0.1)
-    assert out.source == 'raceline' and np.all(out.v > 0.0)
+    out = choose_output(bad, held, None, ego_s, 3.0, conv, P, age_of_held=P.hold_age + 0.1)
+    assert out.source == 'stop'
 
 
 def test_a_collision_free_spliner_plan_is_the_next_fallback(conv):
@@ -98,38 +152,20 @@ def test_a_collision_free_spliner_plan_is_the_next_fallback(conv):
     bad = plan_mpc(ego_s, 0.0, 3.0, [wall_across_the_track()], conv, P)
     s = np.linspace(ego_s + 0.5, ego_s + 5.0, 10)
     spliner = PlanResult(EVADING, 'evading', s=s, d=np.zeros(10), v=np.full(10, 2.5))
-    out = choose_output(bad, None, spliner, ego_s, P)
+    out = choose_output(bad, None, spliner, ego_s, 3.0, conv, P)
     assert out.source == 'spliner' and out.status == EVADING
     assert np.allclose(out.v, 2.5)
 
 
-def test_no_fallback_output_is_ever_a_zero_speed_or_empty_plan(conv):
-    ego_s = 5.0
-    bad = plan_mpc(ego_s, 0.0, 0.0, [wall_across_the_track()], conv, P)  # car at rest
-    for spliner in (None, PlanResult(NO_ROOM, 'x'), PlanResult('too close', 'x')):
-        out = choose_output(bad, None, spliner, ego_s, P)
-        assert len(out.s) > 0
-        assert np.all(out.v >= P.v_min - 1e-9)
-
-
-def test_an_obstacle_is_passed_on_the_side_with_more_room(conv):
-    # obstacle on the left (d in [0.2, 0.8]): the right side has more room, so the car goes right
-    ob = obstacle(7.0, 8.0, d_left=0.8, d_right=0.2)
-    lb, ub, side = corridor(ob, np.array([7.5]), conv, P)
-    assert side == 'right'
-    assert ub[0] == pytest.approx(0.2 - (P.car_width / 2 + P.margin))
-
-
-def test_a_narrow_obstacle_is_planned_round_on_the_open_side(conv):
-    """A gap on the right leaves a corridor: the MPC solves and the plan goes right of the obstacle."""
-    ob = obstacle(8.0, 9.0, d_left=0.4, d_right=0.1)
-    m = plan_mpc(5.0, 0.0, 3.0, [ob], conv, P)
-    assert m['status'] == 'solved'
-    assert m['side'] == 'right'
-    out = choose_output(m, None, None, 5.0, P)
-    assert out.source == 'mpc' and out.status == EVADING and out.side == 'right'
-    # the bound is evaluated at the reference s (Eq 12c), so the window is tested on s_ref
-    inside = (m['s_ref'] >= ob.s_start - P.car_rear) & (m['s_ref'] <= ob.s_end + P.car_front)
-    assert np.any(inside)
-    clear_right = ob.d_right - (P.car_width / 2 + P.margin)
-    assert np.all(out.d[inside] <= clear_right + 1e-4)   # right of the obstacle while passing it
+def test_every_output_obeys_the_status_contract(conv):
+    """Sweep: clear, evading, stop, follow and hold all keep the local_path contract."""
+    cases = [
+        ([], 3.0), ([wall_across_the_track()], 3.0),
+        ([wall_across_the_track(is_static=False, vs=2.0)], 3.0),
+        ([wall_across_the_track(is_static=False, vs=0.0)], 6.0),
+        ([obstacle(8.0, 9.0, 0.4, 0.1)], 3.0),
+    ]
+    for obs, v in cases:
+        m, out = run_chain(conv, 5.0, v, obs)
+        assert_contract(out)
+        assert out.status in (CLEAR, EVADING, NO_ROOM, FOLLOWING)

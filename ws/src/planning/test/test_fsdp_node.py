@@ -58,12 +58,13 @@ def node(ros, tracks):
     n.destroy_node()
 
 
-def wall_across_the_track(s0, s1):
+def wall_across_the_track(s0, s1, is_static=True, vs=0.0):
     o = Obstacle()
     o.id = 1
     o.s_start, o.s_end, o.s_center = s0, s1, (s0 + s1) / 2
     o.d_left, o.d_right, o.d_center = 1.2, -1.2, 0.0   # wider than the track (edges at +-1.0)
-    o.is_static = True
+    o.is_static = is_static
+    o.vs = vs
     return o
 
 
@@ -79,17 +80,23 @@ def feed(n, s, d, v, obstacles):
     n.obs_cb(arr)
 
 
-def test_an_unreachable_lateral_bound_still_publishes_a_moving_path(node):
-    feed(node, 5.0, 0.0, 3.0, [wall_across_the_track(8.0, 9.0)])
+def test_a_confirmed_static_obstacle_with_no_room_is_a_stop(node):
+    """NO_ROOM with an empty trajectory: the stop the consumer ramps (the existing rule)."""
+    feed(node, 5.0, 0.0, 3.0, [wall_across_the_track(8.0, 9.0, is_static=True)])
     node.tick()
-    assert len(node.pub.msgs) == 1, 'a stale or stopped node would publish nothing'
     msg = node.pub.msgs[0]
-    assert len(msg.wpnts) > 0
-    speeds = [w.vx_mps for w in msg.wpnts]
-    assert min(speeds) > 0.0 and min(speeds) >= node.fsdp.v_min - 1e-6
+    assert len(msg.wpnts) == 0
+    assert node.status_pub.msgs[0].status == 'no room'
+
+
+def test_a_moving_obstacle_with_no_room_is_followed_at_the_speed_cap(node):
+    feed(node, 5.0, 0.0, 3.0, [wall_across_the_track(8.0, 9.0, is_static=False, vs=2.0)])
+    node.tick()
+    msg = node.pub.msgs[0]
     status = node.status_pub.msgs[0]
-    assert status.status == 'clear'            # raceline at the floor, flagged in the note
-    assert 'raceline' in status.note
+    assert len(msg.wpnts) == 0
+    assert status.status == 'following'
+    assert status.speed_cap > 0.0
 
 
 def test_a_plan_round_the_obstacle_is_published_with_positive_speed(node):
@@ -101,3 +108,4 @@ def test_a_plan_round_the_obstacle_is_published_with_positive_speed(node):
     msg = node.pub.msgs[0]
     assert len(msg.wpnts) > 0 and min(w.vx_mps for w in msg.wpnts) > 0.0
     assert msg.ot_line == 'fsdp'
+    assert node.status_pub.msgs[0].status == 'evading'

@@ -9,8 +9,9 @@ Each cycle:
   - fsdp_planner.plan_mpc: the MPC plan round the nearest obstacle (or the raceline if there is none).
   - if the MPC is not solved, the spliner's step() is run as the second choice, and
     fsdp_planner.choose_output picks: a held MPC plan while fresh, then a collision-free spliner
-    plan, then the raceline at the speed floor. The output never has zero speed, because a stop
-    on track counts as a critical failure.
+    plan, then the stop-or-follow rule (fsdp_planner's module doc). A stop is NO_ROOM with an
+    empty trajectory, only for a confirmed static obstacle with no room, or a time to contact
+    under ttc_min. Otherwise the car follows at the speed cap, never a zero-speed plan.
 
 The spliner's memory (its commitment) is only advanced on the cycles it is used as a fallback.
 This is a first version; see the limits in fsdp_planner's module doc.
@@ -70,14 +71,15 @@ class FsdpNode(SplinerNode):
         if mpc['status'] != 'solved':
             spliner = self.planner.step(self.ego_s, self.ego_d, self.obstacles)
         age = None if self.held_time is None else now - self.held_time
-        out = choose_output(mpc, self.held, spliner, self.ego_s, self.fsdp, age)
+        out = choose_output(mpc, self.held, spliner, self.ego_s, self.ego_v, self.conv,
+                            self.fsdp, age)
         if out.source == 'mpc':
             self.held = out
             self.held_time = now
 
         if out.source != self.last_source:
             if out.degraded:
-                self.get_logger().warn(f'fsdp fallback: {out.note}')
+                self.get_logger().warn(f'fsdp fallback ({out.status}): {out.note}')
             elif self.last_source is not None:
                 self.get_logger().info(f'fsdp plan from {out.source}: {out.note}')
             self.last_source = out.source
@@ -90,7 +92,7 @@ class FsdpNode(SplinerNode):
         msg.ot_side = out.side or ''
         msg.ot_line = 'fsdp'
         msg.wpnts = self._waypoints(out.s, out.d, out.v)
-        status = PlannerStatus(status=out.status, note=out.note, speed_cap=0.0)
+        status = PlannerStatus(status=out.status, note=out.note, speed_cap=float(out.speed_cap))
         status.header.stamp = msg.header.stamp
         status.header.frame_id = self.map_frame
         self.pub.publish(msg)
