@@ -33,6 +33,7 @@ setup(
             'fake_opponent_node = planning.fake_opponent_node:main',
             'oracle_detector_node = planning.oracle_detector_node:main',   # SIM ONLY
             'spliner_node = planning.spliner_node:main',
+            'fsdp_node = planning.fsdp_node:main',
             'obstacle_tracker_node = planning.obstacle_tracker_node:main',
             'update_waypoints_node = planning.update_waypoints_node:main',
             'collision_prediction_node = planning.collision_prediction_node:main',

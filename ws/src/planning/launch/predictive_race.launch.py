@@ -54,7 +54,8 @@ control must be built and sourced.
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.conditions import IfCondition, UnlessCondition
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node, SetParameter
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
@@ -78,7 +79,18 @@ def chain(context):
                                   'shared_graph.launch.py']),
             launch_arguments={**{k: LaunchConfiguration(k) for k in PASSED_TO_SHARED_GRAPH},
                               'gp': 'dense', 'tracker': 'true'}.items()),
-        Node(package='planning', executable='spliner_node', output='screen', parameters=[{
+        Node(package='planning', executable='spliner_node', output='screen',
+             condition=UnlessCondition(PythonExpression(["'", LaunchConfiguration('planner'), "' == 'fsdp'"])),
+             parameters=[{
+            **params, 'reference': 'raceline',
+            'obs_topic': '/collision_prediction/obstacles',
+            'trail_obs_topic': '/perception/obstacles',
+            'evasion_dist': flt('evasion_dist'), 'trail_gap': flt('trail_gap'),
+            'bound_margin': flt('bound_margin'),
+        }]),
+        Node(package='planning', executable='fsdp_node', output='screen',
+             condition=IfCondition(PythonExpression(["'", LaunchConfiguration('planner'), "' == 'fsdp'"])),
+             parameters=[{
             **params, 'reference': 'raceline',
             'obs_topic': '/collision_prediction/obstacles',
             'trail_obs_topic': '/perception/obstacles',
@@ -101,6 +113,8 @@ def chain(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('track', description='track name under ws/tracks/'),
+        DeclareLaunchArgument('planner', default_value='spliner',
+                              description='spliner (default) | fsdp (design branch: FSDP Frenet MPC)'),
         DeclareLaunchArgument('localizer', default_value='cartographer',
                               description='cartographer | mcl | external (one already running)'),
         DeclareLaunchArgument('state', default_value='TRAILING',
