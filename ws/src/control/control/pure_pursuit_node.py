@@ -69,6 +69,7 @@ from planning.raceline import read_provenance
 
 from control.lookahead import curvature_cap, lookahead
 from control.pose_timing import pose_timing_report
+from control.stop_ramp import ramp_stop
 from control.speed_cap import capped_speed
 
 # raceline.csv columns: s_m; x_m; y_m; psi_rad; kappa_radpm; vx_mps; ax_mps2
@@ -101,6 +102,7 @@ class PurePursuit(Node):
         self.max_offset = p('max_offset', 3.0).value       # m from the line, farther = bad pose
         self.avoid = p('avoid', False).value               # follow /local_path instead of the raceline
         self.max_path_age = p('max_path_age', 0.5).value   # s
+        self.max_brake_decel = p('max_brake_decel', 4.0).value   # m/s^2, a stop brakes at most this hard
         self.max_lateral_accel = p('max_lateral_accel', 9.5).value   # m/s^2, speed cap on the steered arc; 0 = off
         # vehicle geometry comes only from config/vehicle.yaml (pure_pursuit.launch.py loads it)
         self.max_steering_angle = p('max_steering_angle', Parameter.Type.DOUBLE).value
@@ -131,6 +133,7 @@ class PurePursuit(Node):
         self.closest = None
         self.path_xy, self.path_stamp, self.path_valid = None, 0.0, False
         self.speed_cap = 0.0                              # m/s, /local_path/speed_cap; 0 = none
+        self.last_cmd_speed, self.last_cmd_steer, self.last_cmd_t = 0.0, 0.0, None  # for the stop ramp
         self.last_pose_recv = None                        # s, receive time of the last pose (diagnostic)
         self.last_pose = None      # s, clock time of the last pose that got a command
         self.get_logger().info(f'Loaded {path}: {len(self.waypoints)} points; lookahead '
@@ -209,12 +212,23 @@ class PurePursuit(Node):
         if self.max_pose_age < lost <= self.max_pose_age + self.stop_burst:
             self.stop(f'no pose for {lost:.1f} s')
 
-    def stop(self, reason):
+    def stop(self, reason, hard=False):
+        """Stop as a ramp: speed falls at max_brake_decel from the last command, steering is held
+        (stop_ramp.py). hard=True is an immediate zero, for a non-finite command only."""
         self.get_logger().warning(f'Stopping: {reason}', throttle_duration_sec=1.0)
+        now = self.now()
+        if hard or self.last_cmd_t is None:
+            speed, steer = 0.0, 0.0
+        else:
+            speed, steer = ramp_stop(self.last_cmd_speed, self.last_cmd_steer, now - self.last_cmd_t,
+                                     self.max_brake_decel)
         drive = AckermannDriveStamped()
         drive.header.stamp = self.get_clock().now().to_msg()
         drive.header.frame_id = 'base_link'
-        self.drive_pub.publish(drive)   # speed 0, steering 0
+        drive.drive.speed = float(speed)
+        drive.drive.steering_angle = float(steer)
+        self.drive_pub.publish(drive)
+        self.last_cmd_speed, self.last_cmd_steer, self.last_cmd_t = speed, steer, now
 
     def find_closest(self, dists, yaw):
         n = len(self.xy)
@@ -313,13 +327,14 @@ class PurePursuit(Node):
                         f'speed {v_grip:.2f} m/s', throttle_duration_sec=0.5)
                     speed = float(v_grip)
         if not (np.isfinite(steering) and np.isfinite(speed)):
-            return self.stop(f'non-finite command: steering {steering}, speed {speed}')
+            return self.stop(f'non-finite command: steering {steering}, speed {speed}', hard=True)
         drive = AckermannDriveStamped()
         drive.header.stamp = self.get_clock().now().to_msg()
         drive.header.frame_id = 'base_link'
         drive.drive.steering_angle = steering
         drive.drive.speed = float(speed)
         self.drive_pub.publish(drive)
+        self.last_cmd_speed, self.last_cmd_steer, self.last_cmd_t = float(speed), float(steering), self.now()
 
 
 def main():
