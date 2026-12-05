@@ -27,10 +27,9 @@ older than max_pose_age s, or more than max_offset m from the raceline gets a st
 instead; driving resumes on the next good pose. A closest point heading more than 90 deg from the car
 (after a spin, a flipped pose, a teleport) forces the whole-line search; with no point within
 flip_reacquire_distance heading along the car, it stops. With no pose for max_pose_age s (localization
-withheld or lost) a timer sends stops at 20 Hz for stop_burst s, and Ctrl-C brakes at 20 Hz until the car
-stands (at most 3 s): the
-adapter's speed ramp only brakes on a steady stream of stops, a lone one after a pause restarts it near
-the measured speed (close to cruise throttle).
+withheld or lost) a timer sends stops at 20 Hz for stop_burst s, and Ctrl-C brakes at 20 Hz until the
+car stands (at most 3 s): the adapter's speed ramp only brakes on a steady stream of stops, a lone one
+after a pause restarts it near the measured speed (close to cruise throttle).
 
 Grip limit (max_lateral_accel, m/s^2, 0 = off): the speed is capped so the steered arc stays within it,
 speed <= sqrt(max_lateral_accel * wheelbase / tan|steering|). A clean porto lap at speed_scale 1.0 commands
