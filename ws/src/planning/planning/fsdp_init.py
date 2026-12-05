@@ -39,13 +39,21 @@ def rough_path(key_t, key_d, t_grid):
     return np.interp(np.asarray(t_grid, float), np.asarray(key_t, float), np.asarray(key_d, float))
 
 
+def _trapezoid(y, x):
+    """Trapezoid rule, written out: np.trapezoid is numpy >= 2.0, and the humble-design image
+    ships numpy 1.21 (found by the image run, 089215c)."""
+    y = np.asarray(y, float)
+    x = np.asarray(x, float)
+    return float(np.sum((y[1:] + y[:-1]) * np.diff(x)) / 2.0)
+
+
 def _cost(T, t_grid, p_star):
     """H (6x6) and f (6,) so that the Eq 9 cost is k^T H k - 2 f^T k + const."""
     i = np.arange(DEGREE + 1)
     ii, jj = np.meshgrid(i, i, indexing='ij')
     H = T ** (ii + jj + 1) / (ii + jj + 1.0)
     beta = basis(t_grid)
-    f = np.array([np.trapezoid(beta[:, k] * p_star, t_grid) for k in range(DEGREE + 1)])
+    f = np.array([_trapezoid(beta[:, k] * p_star, t_grid) for k in range(DEGREE + 1)])
     return H, f
 
 
